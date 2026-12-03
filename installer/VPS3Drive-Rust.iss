@@ -13,8 +13,9 @@ DefaultGroupName=VPS3Drive
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..
+MinVersion=6.1sp1
 #ifdef IsArm64
-OutputBaseFilename=VPS3Drive-Rust-Setup-v{#MyAppVersion}-arm64
+OutputBaseFilename=VPS3Drive-Rust-Setup-v{#MyAppVersion}_arm64
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
 #else

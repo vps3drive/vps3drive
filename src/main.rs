@@ -2290,9 +2290,9 @@ mod tests {
             "html_url": "https://github.com/vps3drive/vps3drive/releases/tag/v1.2.0",
             "assets": [
                 {
-                    "name": "VPS3Drive-Rust-Setup-v1.2.0-arm64.exe",
+                    "name": "VPS3Drive-Rust-Setup-v1.2.0_arm64.exe",
                     "size": 4900000,
-                    "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0-arm64.exe"
+                    "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0_arm64.exe"
                 },
                 {
                     "name": "VPS3Drive-Rust-v1.2.0-win-x64-portable.zip",

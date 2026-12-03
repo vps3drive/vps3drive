@@ -79,6 +79,15 @@ jobs:
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 
+          # Ensure compiled CARGO_PKG_VERSION and About dialog match resolved release version
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          $cargoToml = [regex]::Replace($cargoToml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "Cargo.toml"), $cargoToml, (New-Object System.Text.UTF8Encoding($false)))
+
+          $uiHtml = Get-Content "src\ui.html" -Raw
+          $uiHtml = [regex]::Replace($uiHtml, 'Version \d+\.\d+\.\d+ —', "Version $ver —")
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "src\ui.html"), $uiHtml, (New-Object System.Text.UTF8Encoding($false)))
+
       - name: Install WinFsp SDK
         shell: pwsh
         run: |
