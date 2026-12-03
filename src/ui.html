@@ -250,7 +250,7 @@
       <img src="http://app.localhost/logo.png" alt="" style="width:16px;height:16px;border-radius:3px;object-fit:cover;" />
       <span>VPS3Drive Service Status: <span class="sb-running">Running</span></span>
       <span class="sb-sep"></span>
-      <span style="color:var(--muted);">WinFsp: Native Rust Engine Â· <span id="mountedCountText">0 mounted</span></span>
+      <span style="color:var(--muted);">WinFsp: Native Rust Engine · <span id="mountedCountText">0 mounted</span></span>
     </div>
     <span class="sb-link" onclick="switchBottomTab('logs')">Show event log</span>
   </div>
@@ -260,7 +260,7 @@
     <div class="modal" style="width:580px;">
       <div class="modal-header">
         <span id="driveModalTitle">Add New Mapped Drive</span>
-        <button class="modal-close" onclick="closeModal('driveModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('driveModal')">✕</button>
       </div>
       <div class="modal-body" style="padding:12px;">
         <div class="tab-strip">
@@ -334,12 +334,12 @@
     <div class="modal">
       <div class="modal-header">
         <span id="browserTitle">Select Amazon S3 Bucket</span>
-        <button class="modal-close" onclick="closeModal('browserModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('browserModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="row" style="justify-content:space-between;">
           <span id="browserPath" style="font-size:12px;color:var(--muted);">Buckets Root</span>
-          <button class="btn" style="flex:0 0 auto;min-width:60px;" onclick="browserUp()">â†‘ Up</button>
+          <button class="btn" style="flex:0 0 auto;min-width:60px;" onclick="browserUp()">↑ Up</button>
         </div>
         <div id="browserList" style="max-height:260px;overflow:auto;border:1px solid var(--border);background:var(--surface);"></div>
       </div>
@@ -355,7 +355,7 @@
     <div class="modal" style="width:660px;">
       <div class="modal-header">
         <span>Storage Accounts</span>
-        <button class="modal-close" onclick="closeModal('accountsModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('accountsModal')">✕</button>
       </div>
       <div class="modal-body" style="gap:8px;">
         <div style="color:var(--muted);font-size:12px;">Add, edit, delete, and reorder storage accounts.</div>
@@ -393,7 +393,7 @@
     <div class="modal" style="width:560px;">
       <div class="modal-header">
         <span id="acctFormTitle">Storage Account</span>
-        <button class="modal-close" onclick="closeModal('accountEditorModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('accountEditorModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="row">
@@ -473,7 +473,7 @@
     <div class="modal">
       <div class="modal-header">
         <span>Default HTTP Headers</span>
-        <button class="modal-close" onclick="closeModal('headersModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('headersModal')">✕</button>
       </div>
       <div class="modal-body">
         <div id="headersList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -495,7 +495,7 @@
     <div class="modal" style="width:650px;">
       <div class="modal-header">
         <span>VPS3Drive Options</span>
-        <button class="modal-close" onclick="closeModal('optionsModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('optionsModal')">✕</button>
       </div>
       <div class="modal-body" style="padding:12px;">
         <div style="display:flex;border:1px solid var(--border);background:var(--surface);min-height:330px;">
@@ -652,7 +652,7 @@
                   </div>
                   <label class="check"><input type="checkbox" id="optWriteBack" checked /> Enable Background Write-Back Queue (Concurrent Multipart)</label>
                   <div class="row">
-                    <div class="field" style="flex:0 0 210px;"><label>Sequential prefetch chunks (0â€“8):</label></div>
+                    <div class="field" style="flex:0 0 210px;"><label>Sequential prefetch chunks (0–8):</label></div>
                     <div class="field" style="flex:0 0 80px;"><input id="optPrefetchChunks" type="number" min="0" max="8" value="2" /></div>
                   </div>
                 </div>
@@ -686,7 +686,7 @@
     <div class="modal" style="width:760px;height:520px;">
       <div class="modal-header">
         <span id="versionsModalTitle">S3 Versioning &amp; Trash Recovery</span>
-        <button class="modal-close" onclick="closeModal('versionsModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('versionsModal')">✕</button>
       </div>
       <div class="modal-body" style="flex:1;overflow:hidden;">
         <div style="display:flex;gap:4px;border-bottom:1px solid var(--border);padding-bottom:6px;">
@@ -748,7 +748,7 @@
     <div class="modal" style="width:450px;">
       <div class="modal-header">
         <span id="updateModalTitle">Software Update</span>
-        <button id="updateCloseX" class="modal-close" onclick="onUpdateModalDismiss()">âœ•</button>
+        <button id="updateCloseX" class="modal-close" onclick="onUpdateModalDismiss()">✕</button>
       </div>
       <div class="modal-body" style="padding:18px;gap:12px;line-height:1.5;">
         <div style="display:flex;align-items:center;gap:12px;">
@@ -790,14 +790,14 @@
     <div class="modal" style="width:420px;">
       <div class="modal-header">
         <span>About VPS3Drive</span>
-        <button class="modal-close" onclick="closeModal('aboutModal')">âœ•</button>
+        <button class="modal-close" onclick="closeModal('aboutModal')">✕</button>
       </div>
       <div class="modal-body" style="padding:18px;line-height:1.5;">
         <div style="display:flex;align-items:center;gap:12px;">
           <img src="http://app.localhost/logo.png" alt="VPS3Drive" style="width:48px;height:48px;" />
           <div>
             <div style="font-size:20px;font-weight:600;color:#1F2937;">VPS3Drive</div>
-            <div style="color:var(--muted);font-size:12px;">Version 1.1.2 â€” Open Source Windows S3 Drive Client</div>
+            <div style="color:var(--muted);font-size:12px;">Version 1.1.2 — Open Source Windows S3 Drive Client</div>
           </div>
         </div>
         <div style="font-size:12.5px;">Mount Amazon S3 and S3-compatible buckets as Windows Network or Removable Drives using WinFsp.</div>
@@ -856,7 +856,7 @@
     const list = document.getElementById('browserList');
     if (!res.ok) { list.innerHTML = `<div class="empty">${esc(res.error)}</div>`; return; }
     if (!res.buckets.length) { list.innerHTML = '<div class="empty">No buckets found.</div>'; return; }
-    list.innerHTML = res.buckets.map(b => `<div class="browser-item" onclick="enterBucket('${esc(b)}')"><span>ðŸ“¦ ${esc(b)}</span><span style="color:var(--muted);">Open â†’</span></div>`).join('');
+    list.innerHTML = res.buckets.map(b => `<div class="browser-item" onclick="enterBucket('${esc(b)}')"><span>📦 ${esc(b)}</span><span style="color:var(--muted);">Open →</span></div>`).join('');
   };
 
   window.onPrefixBrowsed = function(res) {
@@ -866,7 +866,7 @@
     list.innerHTML = res.folders.map(f => {
       const clean = f.replace(/\/$/, '');
       const name = clean.split('/').pop();
-      return `<div class="browser-item" onclick="enterPrefix('${esc(clean)}')"><span>ðŸ“ ${esc(name)}</span><span style="color:var(--muted);">Open â†’</span></div>`;
+      return `<div class="browser-item" onclick="enterPrefix('${esc(clean)}')"><span>📁 ${esc(name)}</span><span style="color:var(--muted);">Open →</span></div>`;
     }).join('');
   };
 
@@ -1299,7 +1299,7 @@
     const a = state.accounts.find(x => x.id === id);
     if (!a) return;
     editingAcctId = a.id;
-    document.getElementById('acctFormTitle').textContent = 'Storage Account â€” ' + a.name;
+    document.getElementById('acctFormTitle').textContent = 'Storage Account — ' + a.name;
     document.getElementById('acctPreset').value = '';
     document.getElementById('acctType').value = a.account_type === 'AmazonS3' ? 'AmazonS3' : 'S3Compatible';
     document.getElementById('acctName').value = a.name;
@@ -1466,7 +1466,7 @@
     if (!selectedId) return;
     versionsDriveId = selectedId;
     const d = state.drives.find(x => x.id === selectedId);
-    document.getElementById('versionsModalTitle').textContent = `Versions & Trash â€” ${d ? d.drive_letter + '\\ (' + d.bucket + ')' : ''}`;
+    document.getElementById('versionsModalTitle').textContent = `Versions & Trash — ${d ? d.drive_letter + '\\ (' + d.bucket + ')' : ''}`;
     document.getElementById('verFilterPrefix').value = d && d.prefix ? d.prefix : '';
     switchVersionsTab('versions');
     openModal('versionsModal');
@@ -1477,7 +1477,7 @@
     selectedId = driveId;
     versionsDriveId = driveId;
     const d = state.drives.find(x => x.id === driveId);
-    document.getElementById('versionsModalTitle').textContent = `Versions & Trash â€” ${d ? d.drive_letter + '\\ (' + d.bucket + ')' : ''}`;
+    document.getElementById('versionsModalTitle').textContent = `Versions & Trash — ${d ? d.drive_letter + '\\ (' + d.bucket + ')' : ''}`;
     document.getElementById('verFilterPrefix').value = key || '';
     switchVersionsTab('versions');
     openModal('versionsModal');
@@ -1511,7 +1511,7 @@
     }
     tbody.innerHTML = list.map(v => {
       const stateLabel = v.is_delete_marker ? 'DeleteMarker' : (v.is_latest ? 'Latest' : 'Previous');
-      const vidShort = v.version_id.length > 16 ? v.version_id.slice(0, 14) + 'â€¦' : v.version_id;
+      const vidShort = v.version_id.length > 16 ? v.version_id.slice(0, 14) + '…' : v.version_id;
       const restoreLabel = v.is_delete_marker ? 'Undelete' : 'Restore';
       const restoreBtn = (!v.is_latest || v.is_delete_marker)
         ? `<button class="btn" style="padding:2px 6px;" onclick="restoreVersion('${esc(v.key)}','${esc(v.version_id)}',${!!v.is_delete_marker})">${restoreLabel}</button>`
@@ -1607,7 +1607,7 @@
     document.getElementById('updateModalTitle').textContent = 'Software Update Available';
     const titleSuffix = info.is_rebuild ? ' (Newer Build)' : '';
     document.getElementById('updateHeadline').textContent = `VPS3Drive ${info.latest_version}${titleSuffix} is available`;
-    document.getElementById('updateSubline').textContent = parts.join(' â€¢ ');
+    document.getElementById('updateSubline').textContent = parts.join(' • ');
     document.getElementById('updatePromptBox').style.display = 'block';
     document.getElementById('updateProgressBox').style.display = 'none';
     const errEl = document.getElementById('updateErrorBanner');
