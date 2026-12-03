@@ -1235,7 +1235,7 @@ fn launch_installer(installer_path: &std::path::Path) -> Result<(), String> {
 
     let verb = HSTRING::from("open");
     let file = HSTRING::from(installer_path.as_os_str());
-    let params = HSTRING::from("/SILENT");
+    let params = HSTRING::from("/SILENT /CLOSEAPPLICATIONS");
     let res = unsafe { ShellExecuteW(None, &verb, &file, &params, None, SW_SHOWNORMAL) };
     let code = res.0 as isize;
     if code <= 32 {

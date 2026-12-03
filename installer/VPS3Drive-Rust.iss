@@ -27,7 +27,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
-CloseApplications=yes
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -46,7 +47,8 @@ Name: "{autodesktop}\VPS3Drive"; Filename: "{app}\vps3drive-rust.exe"; Tasks: de
 
 [Run]
 Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\winfsp.msi"" /qn /norestart"; StatusMsg: "Installing WinFsp filesystem driver..."; Flags: waituntilterminated; Check: not IsWinFspInstalled
-Filename: "{app}\vps3drive-rust.exe"; Description: "{cm:LaunchProgram,VPS3Drive}"; Flags: nowait postinstall
+Filename: "{app}\vps3drive-rust.exe"; Description: "{cm:LaunchProgram,VPS3Drive}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "explorer.exe"; Parameters: """{app}\vps3drive-rust.exe"""; Flags: nowait; Check: WizardSilent
 
 [Code]
 function IsWinFspInstalled(): Boolean;
