@@ -1143,7 +1143,16 @@ fn main() {
         .with_background_color((243, 243, 243, 255))
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
-            log_debug(&format!("IPC recv: {body}"));
+            let cmd_name = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("type")
+                        .or_else(|| v.get("cmd"))
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            log_debug(&format!("IPC recv: {cmd_name}"));
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(body));
         })
         .build(&window)
@@ -1867,7 +1876,7 @@ fn main() {
                                         let t0 = std::time::Instant::now();
                                         let res = S3Client::new(cfg)
                                             .and_then(|c| c.list_buckets())
-                                            .map(|b| format!("Connected ({} ms) â€” {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
+                                            .map(|b| format!("Connected ({} ms) Ã¢â‚¬â€ {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
                                         let _ = p.send_event(UserEvent::AccountTested(res));
                                     });
                                 }
