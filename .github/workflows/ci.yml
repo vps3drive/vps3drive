@@ -14,10 +14,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust gnullvm toolchain
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnullvm
+          toolchain: stable-x86_64-pc-windows-msvc
 
       - name: Install WinFsp & LLVM
         shell: pwsh

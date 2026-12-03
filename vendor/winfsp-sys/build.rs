@@ -143,14 +143,29 @@ fn main() {
 
         let bindings = bindings.clang_arg(&format!("--target={}", clang_target));
 
-        let bindings = bindings
+        match bindings
             .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
             .generate()
-            .expect("Unable to generate bindings");
-
-        bindings
-            .write_to_file(out_dir.join("bindings.rs"))
-            .expect("Couldn't write bindings!");
+        {
+            Ok(b) => {
+                b.write_to_file(out_dir.join("bindings.rs"))
+                    .expect("Couldn't write bindings!");
+            }
+            Err(err) => {
+                let pregen = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+                    .join("src")
+                    .join("bindings.rs");
+                if target_arch == "x86_64" && pregen.exists() {
+                    println!(
+                        "cargo:warning=bindgen failed ({err}); using pre-generated src/bindings.rs"
+                    );
+                    fs::copy(&pregen, out_dir.join("bindings.rs"))
+                        .expect("Couldn't copy pre-generated bindings!");
+                } else {
+                    panic!("Unable to generate bindings: {err:?}");
+                }
+            }
+        }
     }
 
     #[cfg(not(feature = "system"))]

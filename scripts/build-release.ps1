@@ -34,6 +34,12 @@ if (Test-Path $WinFspDll) {
     Copy-Item $WinFspDll $PublishDir -Force
 }
 
+$Wv2Loader = Get-ChildItem -Path (Join-Path $RepoRoot "target\release\build") -Recurse -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match "\\x64\\" } |
+    Select-Object -First 1
+if (-not $Wv2Loader) { throw "WebView2Loader.dll (x64) not found in target\release\build" }
+Copy-Item $Wv2Loader.FullName $PublishDir -Force
+
 $PortableStage = Join-Path $RepoRoot "publish\portable-stage"
 Remove-Item $PortableStage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $PortableStage -Force | Out-Null

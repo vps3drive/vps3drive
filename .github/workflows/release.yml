@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (leave blank to use Cargo.toml version)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -17,20 +22,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust gnullvm toolchain
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnullvm
+          toolchain: stable-x86_64-pc-windows-msvc
 
       - name: Resolve version
         id: version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ($tag -match '^v(\d+\.\d+\.\d+)') {
+          $inputVer = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+          $refName = "${{ github.ref_name }}"
+          if ($inputVer -match '^\d+\.\d+\.\d+') {
+            $ver = $inputVer
+            $tag = "v$ver"
+          } elseif ($refName -match '^v(\d+\.\d+\.\d+)') {
             $ver = $Matches[1]
+            $tag = $refName
           } else {
-            $ver = "1.0.0"
+            $cargo = Get-Content "Cargo.toml" -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "1.0.0"
+            }
+            $tag = "v$ver"
           }
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$ver" >> $env:GITHUB_OUTPUT
@@ -52,6 +68,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path "publish\win-x64" | Out-Null
           Copy-Item "target\release\vps3drive-rust.exe" "publish\win-x64\" -Force
           Copy-Item "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll" "publish\win-x64\" -Force
+          $wv2Loader = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" | Where-Object { $_.FullName -match "\\x64\\" } | Select-Object -First 1
+          if (-not $wv2Loader) { throw "WebView2Loader.dll (x64) not found in target\release\build" }
+          Copy-Item $wv2Loader.FullName "publish\win-x64\" -Force
 
           $zipName = "VPS3Drive-Rust-${{ steps.version.outputs.tag }}-win-x64-portable.zip"
           Copy-Item "installer\deps\winfsp.msi" "publish\win-x64\winfsp.msi" -Force
@@ -73,6 +92,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
           files: |
             ${{ steps.pkg.outputs.zip }}
             ${{ steps.setup.outputs.exe }}
