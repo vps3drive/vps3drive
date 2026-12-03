@@ -269,11 +269,14 @@ struct UiStatePayload<'a> {
 #[derive(Clone, Serialize, Debug)]
 struct UpdateInfo {
     update_available: bool,
+    is_rebuild: bool,
     current_version: String,
     latest_version: String,
     download_url: String,
     html_url: String,
     asset_size_bytes: u64,
+    package_kind: String,
+    published_at: String,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -309,7 +312,7 @@ enum UserEvent {
     PrefixBrowsed(Result<Vec<String>, String>),
     UpdateChecked(bool, Result<UpdateInfo, String>),
     UpdateProgress(UpdateProgressPayload),
-    LaunchInstaller(PathBuf),
+    LaunchInstaller { path: PathBuf, is_portable_zip: bool },
     VersionsLoaded(Result<Vec<S3VersionEntry>, String>),
     VersionActionDone(Result<String, String>),
     TrashLoaded(Result<Vec<TrashEntryView>, String>),
@@ -1040,7 +1043,57 @@ fn parse_semver3(s: &str) -> (u32, u32, u32) {
     )
 }
 
-fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, String> {
+fn detect_runtime_arch() -> &'static str {
+    if let Ok(arch) = std::env::var("PROCESSOR_ARCHITEW6432")
+        .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
+    {
+        let a = arch.trim().to_ascii_uppercase();
+        if a.contains("ARM64") || a.contains("AARCH64") {
+            return "arm64";
+        }
+        if a == "AMD64" || a == "X86_64" {
+            return "x64";
+        }
+    }
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+fn detect_is_portable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| !dir.join("unins000.exe").exists()))
+        .unwrap_or(false)
+}
+
+fn current_build_unix_secs() -> i64 {
+    option_env!("VPS3DRIVE_BUILD_TS")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_rfc3339_ts(s: &str) -> (i64, String) {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        let local_dt = dt.with_timezone(&chrono::Local);
+        (
+            dt.timestamp(),
+            local_dt.format("%Y-%m-%d %H:%M").to_string(),
+        )
+    } else {
+        (0, String::new())
+    }
+}
+
+fn parse_github_release_for_target(
+    body: &str,
+    current: &str,
+    current_build_ts: i64,
+    arch: &str,
+    is_portable: bool,
+) -> Result<UpdateInfo, String> {
     let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let tag = json
         .get("tag_name")
@@ -1052,21 +1105,67 @@ fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, St
         .and_then(|v| v.as_str())
         .unwrap_or("https://github.com/vps3drive/vps3drive/releases")
         .to_string();
+    let rel_pub_raw = json
+        .get("published_at")
+        .or_else(|| json.get("created_at"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
     let mut dl_url = None;
     let mut asset_size = 0u64;
+    let mut asset_updated_raw = String::new();
+    let mut resolved_portable = false;
+
     if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-        let want_arm64 = cfg!(target_arch = "aarch64");
-        for a in assets {
-            if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
-                let lower = u.to_ascii_lowercase();
-                let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
-                if lower.contains("rust") && lower.ends_with(".exe") && is_arm_asset == want_arm64 {
-                    dl_url = Some(u.to_string());
-                    asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                    break;
+        let want_arm64 = arch.eq_ignore_ascii_case("arm64");
+
+        if is_portable {
+            for a in assets {
+                if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
+                    let lower = u.to_ascii_lowercase();
+                    let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
+                    if lower.contains("portable")
+                        && lower.ends_with(".zip")
+                        && is_arm_asset == want_arm64
+                    {
+                        dl_url = Some(u.to_string());
+                        asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        asset_updated_raw = a
+                            .get("updated_at")
+                            .or_else(|| a.get("created_at"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        resolved_portable = true;
+                        break;
+                    }
                 }
             }
         }
+
+        if dl_url.is_none() {
+            for a in assets {
+                if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
+                    let lower = u.to_ascii_lowercase();
+                    let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
+                    if lower.contains("rust")
+                        && lower.ends_with(".exe")
+                        && is_arm_asset == want_arm64
+                    {
+                        dl_url = Some(u.to_string());
+                        asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        asset_updated_raw = a
+                            .get("updated_at")
+                            .or_else(|| a.get("created_at"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        break;
+                    }
+                }
+            }
+        }
+
         if dl_url.is_none() {
             for a in assets {
                 if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
@@ -1075,20 +1174,52 @@ fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, St
                     if lower.ends_with(".exe") && is_arm_asset == want_arm64 {
                         dl_url = Some(u.to_string());
                         asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        asset_updated_raw = a
+                            .get("updated_at")
+                            .or_else(|| a.get("created_at"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         break;
                     }
                 }
             }
         }
     }
-    let update_available = !tag.is_empty() && parse_semver3(&tag) > parse_semver3(current);
+
+    let ts_source = if !asset_updated_raw.is_empty() {
+        asset_updated_raw.as_str()
+    } else {
+        rel_pub_raw
+    };
+    let (asset_ts, published_at) = parse_rfc3339_ts(ts_source);
+
+    let kind_label = if resolved_portable {
+        format!("Portable ({arch})")
+    } else {
+        format!("Setup ({arch})")
+    };
+
+    let remote_ver = parse_semver3(&tag);
+    let local_ver = parse_semver3(current);
+    let newer_semver = !tag.is_empty() && remote_ver > local_ver;
+    // Allow 240s buffer for CI packaging/upload right after `cargo build` so a fresh install never flags itself
+    let is_rebuild = !tag.is_empty()
+        && remote_ver == local_ver
+        && current_build_ts > 0
+        && asset_ts > current_build_ts + 240;
+    let update_available = newer_semver || is_rebuild;
+
     Ok(UpdateInfo {
         update_available,
+        is_rebuild,
         current_version: current.to_string(),
         latest_version: tag,
         download_url: dl_url.unwrap_or_else(|| html_url.clone()),
         html_url,
         asset_size_bytes: asset_size,
+        package_kind: kind_label,
+        published_at,
     })
 }
 
@@ -1108,7 +1239,13 @@ fn check_github_updates() -> Result<UpdateInfo, String> {
         return Err(format!("GitHub API returned {}", resp.status()));
     }
     let body = resp.text().map_err(|e| e.to_string())?;
-    parse_github_release_json(&body, current)
+    parse_github_release_for_target(
+        &body,
+        current,
+        current_build_unix_secs(),
+        detect_runtime_arch(),
+        detect_is_portable(),
+    )
 }
 
 fn download_file_with_progress<F>(
@@ -1243,6 +1380,83 @@ fn launch_installer(installer_path: &std::path::Path) -> Result<(), String> {
             "Installer launch was cancelled or failed (ShellExecute code {code})"
         ));
     }
+    Ok(())
+}
+
+fn launch_portable_updater(zip_path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current exe: {e}"))?;
+    let app_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Cannot resolve app directory".to_string())?;
+
+    let stage_root = std::env::temp_dir().join(format!(
+        "vps3drive_portable_upd_{}",
+        std::process::id()
+    ));
+    let extract_dir = stage_root.join("extracted");
+    let _ = std::fs::remove_dir_all(&stage_root);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Cannot create staging directory: {e}"))?;
+
+    let ps_script = format!(
+        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+        zip_path.to_string_lossy().replace('\'', "''"),
+        extract_dir.to_string_lossy().replace('\'', "''")
+    );
+    let status = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .status()
+        .map_err(|e| format!("Failed to invoke Expand-Archive: {e}"))?;
+    if !status.success() {
+        return Err("Failed to extract portable update archive.".to_string());
+    }
+    if !extract_dir.join("vps3drive-rust.exe").exists() {
+        return Err("Extracted portable archive is missing vps3drive-rust.exe.".to_string());
+    }
+
+    let cmd_path = stage_root.join("apply_portable.cmd");
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vps3drive-rust.exe");
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"SRC={}\"\r\n\
+         set \"DST={}\"\r\n\
+         for /L %%i in (1,1,25) do (\r\n\
+           copy /Y \"%SRC%\\vps3drive-rust.exe\" \"%DST%\\{}\" >nul 2>&1 && goto :ok\r\n\
+           timeout /t 1 /nobreak >nul\r\n\
+         )\r\n\
+         exit /b 1\r\n\
+         :ok\r\n\
+         if exist \"%SRC%\\WebView2Loader.dll\" copy /Y \"%SRC%\\WebView2Loader.dll\" \"%DST%\\WebView2Loader.dll\" >nul 2>&1\r\n\
+         if exist \"%SRC%\\winfsp-x64.dll\" copy /Y \"%SRC%\\winfsp-x64.dll\" \"%DST%\\winfsp-x64.dll\" >nul 2>&1\r\n\
+         if exist \"%SRC%\\winfsp-a64.dll\" copy /Y \"%SRC%\\winfsp-a64.dll\" \"%DST%\\winfsp-a64.dll\" >nul 2>&1\r\n\
+         start \"\" \"%DST%\\{}\"\r\n\
+         let _ = del /F /Q \"{}\" >nul 2>&1\r\n\
+         rd /S /Q \"%SRC%\" >nul 2>&1\r\n",
+        extract_dir.display(),
+        app_dir.display(),
+        exe_name,
+        exe_name,
+        zip_path.display()
+    );
+    let script = script.replace("let _ = del", "del");
+    std::fs::write(&cmd_path, script)
+        .map_err(|e| format!("Failed to write portable update script: {e}"))?;
+
+    Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/c", &cmd_path.to_string_lossy()])
+        .spawn()
+        .map_err(|e| format!("Failed to start portable updater: {e}"))?;
+
     Ok(())
 }
 
@@ -1553,18 +1767,26 @@ fn main() {
                     let p_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
                     let _ = webview.evaluate_script(&format!("window.onUpdateProgress({p_json});"));
                 }
-                UserEvent::LaunchInstaller(installer_path) => {
-                    match launch_installer(&installer_path) {
+                UserEvent::LaunchInstaller {
+                    path: installer_path,
+                    is_portable_zip,
+                } => {
+                    let launch_res = if is_portable_zip {
+                        launch_portable_updater(&installer_path)
+                    } else {
+                        launch_installer(&installer_path)
+                    };
+                    match launch_res {
                         Ok(()) => {
                             ctrl.log(format!(
-                                "Launching update installer {} and exiting...",
+                                "Applying update {} and restarting...",
                                 installer_path.display()
                             ));
                             ctrl.unmount_all();
                             *control_flow = ControlFlow::Exit;
                         }
                         Err(err) => {
-                            ctrl.log(format!("Update installer launch failed: {err}"));
+                            ctrl.log(format!("Update install failed: {err}"));
                             let payload = UpdateProgressPayload {
                                 status: "error".to_string(),
                                 version: String::new(),
@@ -1680,7 +1902,11 @@ fn main() {
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(0);
 
-                                if dl_url.is_empty() || !dl_url.to_ascii_lowercase().ends_with(".exe") {
+                                let lower_url = dl_url.to_ascii_lowercase();
+                                let is_exe = lower_url.ends_with(".exe");
+                                let is_zip = lower_url.ends_with(".zip");
+
+                                if dl_url.is_empty() || (!is_exe && !is_zip) {
                                     if !dl_url.is_empty() {
                                         let _ = Command::new("cmd").args(["/c", "start", "", &dl_url]).spawn();
                                     }
@@ -1697,8 +1923,9 @@ fn main() {
                                             .chars()
                                             .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
                                             .collect();
+                                        let ext = if is_zip { "zip" } else { "exe" };
                                         let dest = std::env::temp_dir()
-                                            .join(format!("VPS3Drive-Rust-Setup-{safe_ver}.exe"));
+                                            .join(format!("VPS3Drive-Rust-Update-{safe_ver}.{ext}"));
 
                                         let ver_cb = ver.clone();
                                         let p_cb = p.clone();
@@ -1736,7 +1963,10 @@ fn main() {
                                                     },
                                                 ));
                                                 std::thread::sleep(std::time::Duration::from_millis(250));
-                                                let _ = p.send_event(UserEvent::LaunchInstaller(dest));
+                                                let _ = p.send_event(UserEvent::LaunchInstaller {
+                                                    path: dest,
+                                                    is_portable_zip: is_zip,
+                                                });
                                             }
                                             Err(e) if e == "__CANCELLED__" => {
                                                 let _ = p.send_event(UserEvent::UpdateProgress(
@@ -2284,41 +2514,96 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn test_parse_github_release_selects_rust_exe_and_size() {
+    fn test_parse_github_release_auto_detects_arch_edition_and_upload_time() {
         let sample = r#"{
             "tag_name": "v1.2.0",
+            "published_at": "2026-12-03T10:00:00Z",
             "html_url": "https://github.com/vps3drive/vps3drive/releases/tag/v1.2.0",
             "assets": [
                 {
                     "name": "VPS3Drive-Rust-Setup-v1.2.0_arm64.exe",
                     "size": 4900000,
+                    "updated_at": "2026-12-03T10:01:00Z",
                     "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0_arm64.exe"
+                },
+                {
+                    "name": "VPS3Drive-Rust-v1.2.0-win-arm64-portable.zip",
+                    "size": 3400000,
+                    "updated_at": "2026-12-03T10:01:00Z",
+                    "browser_download_url": "https://example.com/VPS3Drive-Rust-v1.2.0-win-arm64-portable.zip"
                 },
                 {
                     "name": "VPS3Drive-Rust-v1.2.0-win-x64-portable.zip",
                     "size": 3534814,
+                    "updated_at": "2026-12-03T10:01:00Z",
                     "browser_download_url": "https://example.com/VPS3Drive-Rust-v1.2.0-win-x64-portable.zip"
                 },
                 {
                     "name": "VPS3Drive-Rust-Setup-v1.2.0.exe",
                     "size": 5148465,
+                    "updated_at": "2026-12-03T10:01:00Z",
                     "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0.exe"
                 }
             ]
         }"#;
 
-        let info = parse_github_release_json(sample, "1.1.1").expect("parse ok");
-        assert!(info.update_available);
-        assert_eq!(info.current_version, "1.1.1");
-        assert_eq!(info.latest_version, "v1.2.0");
+        let (asset_ts, _) = parse_rfc3339_ts("2026-12-03T10:01:00Z");
+
+        // 1. x64 Setup
+        let x64_setup =
+            parse_github_release_for_target(sample, "1.1.2", asset_ts - 3600, "x64", false)
+                .unwrap();
+        assert!(x64_setup.update_available);
+        assert!(!x64_setup.is_rebuild);
+        assert_eq!(x64_setup.package_kind, "Setup (x64)");
         assert_eq!(
-            info.download_url,
+            x64_setup.download_url,
             "https://example.com/VPS3Drive-Rust-Setup-v1.2.0.exe"
         );
-        assert_eq!(info.asset_size_bytes, 5_148_465);
+        assert_eq!(x64_setup.asset_size_bytes, 5_148_465);
 
-        let up_to_date = parse_github_release_json(sample, "1.2.0").expect("parse ok");
-        assert!(!up_to_date.update_available);
+        // 2. arm64 Setup
+        let arm_setup =
+            parse_github_release_for_target(sample, "1.1.2", asset_ts - 3600, "arm64", false)
+                .unwrap();
+        assert_eq!(arm_setup.package_kind, "Setup (arm64)");
+        assert_eq!(
+            arm_setup.download_url,
+            "https://example.com/VPS3Drive-Rust-Setup-v1.2.0_arm64.exe"
+        );
+
+        // 3. x64 Portable
+        let x64_port =
+            parse_github_release_for_target(sample, "1.1.2", asset_ts - 3600, "x64", true)
+                .unwrap();
+        assert_eq!(x64_port.package_kind, "Portable (x64)");
+        assert_eq!(
+            x64_port.download_url,
+            "https://example.com/VPS3Drive-Rust-v1.2.0-win-x64-portable.zip"
+        );
+
+        // 4. arm64 Portable
+        let arm_port =
+            parse_github_release_for_target(sample, "1.1.2", asset_ts - 3600, "arm64", true)
+                .unwrap();
+        assert_eq!(arm_port.package_kind, "Portable (arm64)");
+        assert_eq!(
+            arm_port.download_url,
+            "https://example.com/VPS3Drive-Rust-v1.2.0-win-arm64-portable.zip"
+        );
+
+        // 5. Same version (1.2.0 == 1.2.0) built 60s before upload -> NO false-positive update
+        let same_build =
+            parse_github_release_for_target(sample, "1.2.0", asset_ts - 60, "x64", false).unwrap();
+        assert!(!same_build.update_available);
+        assert!(!same_build.is_rebuild);
+
+        // 6. Same version (1.2.0 == 1.2.0), but release asset was re-uploaded 15 minutes AFTER local build -> triggers rebuild update!
+        let reuploaded_hotfix =
+            parse_github_release_for_target(sample, "1.2.0", asset_ts - 900, "x64", false).unwrap();
+        assert!(reuploaded_hotfix.update_available);
+        assert!(reuploaded_hotfix.is_rebuild);
+        assert!(!reuploaded_hotfix.published_at.is_empty());
     }
 
     #[test]
