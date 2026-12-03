@@ -22,6 +22,8 @@ use winfsp::U16CStr;
 use winfsp_sys::{FspCleanupDelete, FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+const DELETED_TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct CachedMeta {
@@ -51,13 +53,20 @@ pub struct S3FileSystem {
     write_back_queue: Option<Arc<WriteBackQueue>>,
     dir_cache: Mutex<HashMap<String, DirCacheEntry>>,
     meta_cache: Mutex<HashMap<String, (Instant, Option<CachedMeta>)>>,
+    deleted_tombstones: Mutex<HashMap<String, Instant>>,
 }
 
 pub struct S3FileContext {
-    key: String,
+    key: Mutex<String>,
     is_dir: bool,
     dir_buffer: DirBuffer,
     state: Mutex<FileState>,
+}
+
+impl S3FileContext {
+    fn key_str(&self) -> String {
+        self.key.lock().map(|g| g.clone()).unwrap_or_default()
+    }
 }
 
 enum WriteBackend {
@@ -133,6 +142,7 @@ impl S3FileSystem {
             write_back_queue,
             dir_cache: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
+            deleted_tombstones: Mutex::new(HashMap::new()),
         }
     }
 
@@ -312,6 +322,20 @@ impl S3FileSystem {
                         },
                     );
                 }
+            }
+        }
+
+        if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+            tombs.retain(|_, ts| ts.elapsed() < DELETED_TOMBSTONE_TTL);
+            if !tombs.is_empty() {
+                children_map.retain(|name, _| {
+                    let full = if dir_key.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{dir_key}/{name}")
+                    };
+                    !tombs.contains_key(&full)
+                });
             }
         }
 
@@ -592,7 +616,7 @@ impl FileSystemContext for S3FileSystem {
     fn open(
         &self,
         file_name: &U16CStr,
-        _create_options: u32,
+        create_options: u32,
         _granted_access: FILE_ACCESS_RIGHTS,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
@@ -603,9 +627,10 @@ impl FileSystemContext for S3FileSystem {
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
 
         self.fill_file_info(&meta, file_info.as_mut());
+        let del_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0 && !self.read_only;
 
         Ok(S3FileContext {
-            key,
+            key: Mutex::new(key),
             is_dir: meta.is_dir,
             dir_buffer: DirBuffer::new(),
             state: Mutex::new(FileState {
@@ -613,7 +638,7 @@ impl FileSystemContext for S3FileSystem {
                 last_modified: meta.last_modified,
                 backend: WriteBackend::None,
                 dirty: false,
-                delete_on_close: false,
+                delete_on_close: del_on_close,
             }),
         })
     }
@@ -642,25 +667,33 @@ impl FileSystemContext for S3FileSystem {
             return Err(STATUS_OBJECT_NAME_COLLISION.into());
         }
 
-        let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
+        if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+            tombs.remove(&key);
+        }
+
+        let now = now_filetime();
+        let meta = CachedMeta {
+            is_dir: (create_options & FILE_DIRECTORY_FILE) != 0,
+            size: 0,
+            last_modified: now,
+        };
+        let is_dir = meta.is_dir;
+
         if is_dir {
             let marker = format!("{key}/");
             self.client
                 .put_object(&self.bucket, &marker, &[])
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
             self.invalidate_path(&key);
+            if let Ok(mut mc) = self.meta_cache.lock() {
+                mc.insert(key.clone(), (Instant::now(), Some(meta.clone())));
+            }
         }
 
-        let now = now_filetime();
-        let meta = CachedMeta {
-            is_dir,
-            size: 0,
-            last_modified: now,
-        };
         self.fill_file_info(&meta, file_info.as_mut());
 
         Ok(S3FileContext {
-            key,
+            key: Mutex::new(key),
             is_dir,
             dir_buffer: DirBuffer::new(),
             state: Mutex::new(FileState {
@@ -677,7 +710,7 @@ impl FileSystemContext for S3FileSystem {
                     }
                 },
                 dirty: !is_dir,
-                delete_on_close: false,
+                delete_on_close: (create_options & FILE_DELETE_ON_CLOSE) != 0,
             }),
         })
     }
@@ -760,6 +793,7 @@ impl FileSystemContext for S3FileSystem {
         let total_size = state.size;
         let max_len = (total_size - offset).min(buffer.len() as u64) as usize;
         drop(state);
+        let ctx_key = context.key_str();
 
         if self.disk_cache.is_enabled() && max_len > 0 {
             let mut copied = 0usize;
@@ -769,7 +803,7 @@ impl FileSystemContext for S3FileSystem {
                 let in_chunk = (cur_off % CACHE_CHUNK_SIZE) as usize;
 
                 let chunk_data = if let Some(cached) =
-                    self.disk_cache.get_chunk(&self.bucket, &context.key, chunk_idx)
+                    self.disk_cache.get_chunk(&self.bucket, &ctx_key, chunk_idx)
                 {
                     cached
                 } else {
@@ -777,10 +811,10 @@ impl FileSystemContext for S3FileSystem {
                     let chunk_len = (total_size - chunk_start).min(CACHE_CHUNK_SIZE) as usize;
                     let fetched = self
                         .client
-                        .get_object_range(&self.bucket, &context.key, chunk_start, chunk_len)
+                        .get_object_range(&self.bucket, &ctx_key, chunk_start, chunk_len)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
                     self.disk_cache
-                        .put_chunk(&self.bucket, &context.key, chunk_idx, &fetched);
+                        .put_chunk(&self.bucket, &ctx_key, chunk_idx, &fetched);
                     fetched
                 };
 
@@ -800,11 +834,11 @@ impl FileSystemContext for S3FileSystem {
                         if next_start >= total_size {
                             break;
                         }
-                        if self.disk_cache.try_begin_prefetch(&self.bucket, &context.key, next_idx) {
+                        if self.disk_cache.try_begin_prefetch(&self.bucket, &ctx_key, next_idx) {
                             let client = Arc::clone(&self.client);
                             let cache = Arc::clone(&self.disk_cache);
                             let bucket = self.bucket.clone();
-                            let key = context.key.clone();
+                            let key = ctx_key.clone();
                             let fetch_len = (total_size - next_start).min(CACHE_CHUNK_SIZE) as usize;
                             std::thread::spawn(move || {
                                 if let Ok(data) =
@@ -823,7 +857,7 @@ impl FileSystemContext for S3FileSystem {
 
         let bytes = self
             .client
-            .get_object_range(&self.bucket, &context.key, offset, max_len)
+            .get_object_range(&self.bucket, &ctx_key, offset, max_len)
             .map_err(|_| STATUS_ACCESS_DENIED)?;
         let to_copy = bytes.len().min(buffer.len());
         buffer[..to_copy].copy_from_slice(&bytes[..to_copy]);
@@ -846,13 +880,14 @@ impl FileSystemContext for S3FileSystem {
             return Err(STATUS_ACCESS_DENIED.into());
         }
 
+        let ctx_key = context.key_str();
         let mut state = context.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
         let current_size = state.size;
 
         if matches!(state.backend, WriteBackend::None) {
             let existing = if current_size > 0 {
                 self.client
-                    .get_object(&self.bucket, &context.key)
+                    .get_object(&self.bucket, &ctx_key)
                     .map_err(|_| STATUS_ACCESS_DENIED)?
             } else {
                 Vec::new()
@@ -916,7 +951,7 @@ impl FileSystemContext for S3FileSystem {
                         None => {
                             let id = self
                                 .client
-                                .create_multipart_upload(&self.bucket, &context.key)
+                                .create_multipart_upload(&self.bucket, &ctx_key)
                                 .map_err(|_| STATUS_ACCESS_DENIED)?;
                             *upload_id = Some(id.clone());
                             id
@@ -926,7 +961,7 @@ impl FileSystemContext for S3FileSystem {
                     let pn = parts.len() + 1;
                     let etag = self
                         .client
-                        .upload_part(&self.bucket, &context.key, &uid, pn, &chunk)
+                        .upload_part(&self.bucket, &ctx_key, &uid, pn, &chunk)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
                     parts.push((pn, etag));
                 }
@@ -972,12 +1007,13 @@ impl FileSystemContext for S3FileSystem {
         if context.is_dir {
             return Err(STATUS_ACCESS_DENIED.into());
         }
+        let ctx_key = context.key_str();
         let mut state = context.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
         if !set_allocation_size {
             if matches!(state.backend, WriteBackend::None) {
                 let existing = if state.size > 0 {
                     self.client
-                        .get_object(&self.bucket, &context.key)
+                        .get_object(&self.bucket, &ctx_key)
                         .map_err(|_| STATUS_ACCESS_DENIED)?
                 } else {
                     Vec::new()
@@ -1052,9 +1088,10 @@ impl FileSystemContext for S3FileSystem {
         let Some(ctx) = context else {
             return Ok(());
         };
+        let ctx_key = ctx.key_str();
         let mut state = ctx.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
         if !ctx.is_dir {
-            self.flush_state(&ctx.key, &mut state)
+            self.flush_state(&ctx_key, &mut state)
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
         }
         let meta = CachedMeta {
@@ -1075,9 +1112,10 @@ impl FileSystemContext for S3FileSystem {
         if self.read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
+        let ctx_key = context.key_str();
         if context.is_dir && delete_file {
             let children = self
-                .list_dir(&context.key)
+                .list_dir(&ctx_key)
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
             if !children.is_empty() {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
@@ -1090,6 +1128,7 @@ impl FileSystemContext for S3FileSystem {
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         let delete_flag = (flags & (FspCleanupDelete as u32)) != 0;
+        let ctx_key = context.key_str();
         if let Ok(mut state) = context.state.lock() {
             if state.delete_on_close || delete_flag {
                 if let WriteBackend::Streaming {
@@ -1097,31 +1136,32 @@ impl FileSystemContext for S3FileSystem {
                     ..
                 } = &mut state.backend
                 {
-                    let _ = self.client.abort_multipart_upload(&self.bucket, &context.key, uid);
+                    let _ = self.client.abort_multipart_upload(&self.bucket, &ctx_key, uid);
                 }
-                let target_key = if context.is_dir {
-                    format!("{}/", context.key)
+                if context.is_dir {
+                    let marker = format!("{ctx_key}/");
+                    let _ = self.client.delete_folder_marker(&self.bucket, &marker);
+                } else if self.soft_delete && !self.is_in_trash(&ctx_key) {
+                    let _ = self.move_to_trash(&ctx_key);
                 } else {
-                    context.key.clone()
-                };
-                if self.soft_delete && !context.is_dir && !self.is_in_trash(&context.key) {
-                    let _ = self.move_to_trash(&context.key);
-                } else {
-                    let _ = self.client.delete_object(&self.bucket, &target_key);
+                    let _ = self.client.delete_object(&self.bucket, &ctx_key);
                 }
                 state.dirty = false;
-                self.disk_cache.invalidate_key(&self.bucket, &context.key);
-                self.invalidate_path(&context.key);
+                if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+                    tombs.insert(ctx_key.clone(), Instant::now());
+                }
+                self.purge_path_cache(&ctx_key);
             } else if !context.is_dir {
-                let _ = self.flush_state(&context.key, &mut state);
+                let _ = self.flush_state(&ctx_key, &mut state);
             }
         }
     }
 
     fn close(&self, context: Self::FileContext) {
+        let ctx_key = context.key_str();
         if let Ok(mut state) = context.state.lock() {
             if !state.delete_on_close && !context.is_dir {
-                let _ = self.flush_state(&context.key, &mut state);
+                let _ = self.flush_state(&ctx_key, &mut state);
             }
         }
     }
@@ -1148,7 +1188,15 @@ impl FileSystemContext for S3FileSystem {
             }
         }
 
-        if context.is_dir {
+        let is_dir = context.is_dir
+            || self
+                .get_meta(&old_key)
+                .ok()
+                .flatten()
+                .map(|m| m.is_dir)
+                .unwrap_or(false);
+
+        if is_dir {
             let old_marker = format!("{old_key}/");
             let new_marker = format!("{new_key}/");
             let objs = self
@@ -1160,31 +1208,50 @@ impl FileSystemContext for S3FileSystem {
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
             let mut deleted_old_marker = false;
             for obj in objs {
+                if obj.key == old_marker {
+                    self.client
+                        .delete_folder_marker(&self.bucket, &old_marker)
+                        .map_err(|_| STATUS_ACCESS_DENIED)?;
+                    deleted_old_marker = true;
+                    continue;
+                }
                 if let Some(suffix) = obj.key.strip_prefix(&old_marker) {
                     let dst = format!("{new_marker}{suffix}");
-                    if self.client.copy_object(&self.bucket, &obj.key, &dst).is_err() {
-                        let data = self
-                            .client
-                            .get_object(&self.bucket, &obj.key)
+                    if obj.key.ends_with('/') {
+                        self.client
+                            .put_object(&self.bucket, &dst, &[])
                             .map_err(|_| STATUS_ACCESS_DENIED)?;
                         self.client
-                            .put_object(&self.bucket, &dst, &data)
+                            .delete_folder_marker(&self.bucket, &obj.key)
                             .map_err(|_| STATUS_ACCESS_DENIED)?;
-                    }
-                    self.client
-                        .delete_object(&self.bucket, &obj.key)
-                        .map_err(|_| STATUS_ACCESS_DENIED)?;
-                    if obj.key == old_marker {
-                        deleted_old_marker = true;
+                    } else {
+                        if self.client.copy_object(&self.bucket, &obj.key, &dst).is_err() {
+                            let data = self
+                                .client
+                                .get_object(&self.bucket, &obj.key)
+                                .map_err(|_| STATUS_ACCESS_DENIED)?;
+                            self.client
+                                .put_object(&self.bucket, &dst, &data)
+                                .map_err(|_| STATUS_ACCESS_DENIED)?;
+                        }
+                        self.client
+                            .delete_object(&self.bucket, &obj.key)
+                            .map_err(|_| STATUS_ACCESS_DENIED)?;
                     }
                 }
             }
             if !deleted_old_marker {
                 self.client
-                    .delete_object(&self.bucket, &old_marker)
+                    .delete_folder_marker(&self.bucket, &old_marker)
                     .map_err(|_| STATUS_ACCESS_DENIED)?;
             }
         } else {
+            // If file has buffered dirty data not yet flushed to S3, flush to old_key first or update key
+            if let Ok(mut st) = context.state.lock() {
+                if st.dirty {
+                    let _ = self.flush_state(&old_key, &mut st);
+                }
+            }
             if self.client.copy_object(&self.bucket, &old_key, &new_key).is_err() {
                 let data = self
                     .client
@@ -1199,8 +1266,39 @@ impl FileSystemContext for S3FileSystem {
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
         }
 
+        if let Ok(mut k) = context.key.lock() {
+            if *k == old_key {
+                *k = new_key.clone();
+            } else if let Some(rest) = k.strip_prefix(&format!("{old_key}/")) {
+                *k = format!("{new_key}/{rest}");
+            }
+        }
+
+        if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+            tombs.insert(old_key.clone(), Instant::now());
+            tombs.remove(&new_key);
+        }
+
         self.purge_path_cache(&old_key);
         self.purge_path_cache(&new_key);
+
+        let now = now_filetime();
+        let sz = context.state.lock().map(|s| s.size).unwrap_or(0);
+        if let Ok(mut mc) = self.meta_cache.lock() {
+            mc.insert(old_key, (Instant::now(), None));
+            mc.insert(
+                new_key,
+                (
+                    Instant::now(),
+                    Some(CachedMeta {
+                        is_dir,
+                        size: if is_dir { 0 } else { sz },
+                        last_modified: now,
+                    }),
+                ),
+            );
+        }
+
         Ok(())
     }
 
@@ -1211,9 +1309,10 @@ impl FileSystemContext for S3FileSystem {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
+        let ctx_key = context.key_str();
         if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             let entries = self
-                .list_dir(&context.key)
+                .list_dir(&ctx_key)
                 .map_err(|_| STATUS_OBJECT_PATH_NOT_FOUND)?;
 
             let mut dot = DirInfo::<255>::new();
@@ -1235,5 +1334,380 @@ impl FileSystemContext for S3FileSystem {
             }
         }
         Ok(context.dir_buffer.read(marker, buffer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::s3::S3Config;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read as IoRead, Write as IoWrite};
+    use std::net::TcpListener;
+    use winfsp::U16CString;
+
+    #[derive(Clone, Debug)]
+    struct MockVersion {
+        vid: String,
+        data: Vec<u8>,
+        is_delete_marker: bool,
+    }
+
+    /// Simulates a Ceph RGW / S3-compatible server WITH versioning enabled AND strict rejection
+    /// of CopyObject/GetObject on `/` pseudo-directory markers.
+    fn spawn_mock_ceph_s3(versioned: bool) -> (String, Arc<Mutex<BTreeMap<String, Vec<MockVersion>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store: Arc<Mutex<BTreeMap<String, Vec<MockVersion>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let store_ref = Arc::clone(&store);
+
+        std::thread::spawn(move || {
+            let mut next_vid = 1u64;
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0].to_string();
+                let raw_target = parts[1].to_string();
+
+                let mut content_len = 0usize;
+                let mut copy_source: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((hk, hv)) = line.split_once(':') {
+                        if hk.eq_ignore_ascii_case("content-length") {
+                            content_len = hv.trim().parse().unwrap_or(0);
+                        } else if hk.eq_ignore_ascii_case("x-amz-copy-source") {
+                            copy_source = Some(hv.trim().to_string());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+
+                let (path_part, query_part) = match raw_target.split_once('?') {
+                    Some((p, q)) => (p, q),
+                    None => (raw_target.as_str(), ""),
+                };
+
+                fn pct_decode(s: &str) -> String {
+                    let bytes = s.as_bytes();
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' && i + 2 < bytes.len() {
+                            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                                    out.push(v);
+                                    i += 3;
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                    String::from_utf8_lossy(&out).into_owned()
+                }
+
+                fn xml_escape(s: &str) -> String {
+                    s.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                        .replace('"', "&quot;")
+                }
+
+                // path-style: /testbucket/<key>
+                let stripped = path_part
+                    .strip_prefix("/testbucket/")
+                    .or_else(|| path_part.strip_prefix("/testbucket"))
+                    .unwrap_or("");
+                let key = pct_decode(stripped);
+
+                let mut qmap: HashMap<String, String> = HashMap::new();
+                for pair in query_part.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    qmap.insert(pct_decode(k), pct_decode(v));
+                }
+
+                let mut st = store_ref.lock().unwrap();
+
+                if method == "GET" && qmap.contains_key("versions") {
+                    let prefix = qmap.get("prefix").cloned().unwrap_or_default();
+                    let mut xml = String::from(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><IsTruncated>false</IsTruncated>",
+                    );
+                    for (k, vers) in st.iter() {
+                        if k.starts_with(&prefix) {
+                            for (idx, v) in vers.iter().rev().enumerate() {
+                                let latest = if idx == 0 { "true" } else { "false" };
+                                if v.is_delete_marker {
+                                    xml.push_str(&format!(
+                                        "<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{latest}</IsLatest><LastModified>2026-12-03T00:00:00Z</LastModified></DeleteMarker>",
+                                        xml_escape(k),
+                                        v.vid
+                                    ));
+                                } else {
+                                    xml.push_str(&format!(
+                                        "<Version><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{latest}</IsLatest><LastModified>2026-12-03T00:00:00Z</LastModified><Size>{}</Size></Version>",
+                                        xml_escape(k),
+                                        v.vid,
+                                        v.data.len()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    xml.push_str("</ListVersionsResult>");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "GET" && qmap.get("list-type").map(|s| s.as_str()) == Some("2") {
+                    let prefix = qmap.get("prefix").cloned().unwrap_or_default();
+                    let delimiter = qmap.get("delimiter").cloned().unwrap_or_default();
+                    let mut contents_xml = String::new();
+                    let mut common_prefixes = std::collections::BTreeSet::new();
+
+                    for (k, vers) in st.iter() {
+                        let Some(latest) = vers.last() else { continue };
+                        if latest.is_delete_marker || !k.starts_with(&prefix) {
+                            continue;
+                        }
+                        let rest = &k[prefix.len()..];
+                        if !delimiter.is_empty() {
+                            if let Some(pos) = rest.find(&delimiter) {
+                                let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                                if cp != prefix {
+                                    common_prefixes.insert(cp);
+                                    continue;
+                                }
+                            }
+                        }
+                        contents_xml.push_str(&format!(
+                            "<Contents><Key>{}</Key><Size>{}</Size><LastModified>2026-12-03T00:00:00Z</LastModified></Contents>",
+                            xml_escape(k),
+                            latest.data.len()
+                        ));
+                    }
+                    let mut cp_xml = String::new();
+                    for cp in common_prefixes {
+                        cp_xml.push_str(&format!(
+                            "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                            xml_escape(&cp)
+                        ));
+                    }
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{contents_xml}{cp_xml}</ListBucketResult>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "PUT" {
+                    if let Some(cs) = copy_source {
+                        let src_decoded = pct_decode(
+                            cs.strip_prefix("/testbucket/").unwrap_or(&cs),
+                        );
+                        // Simulate Ceph RGW / strict S3 rejecting CopyObject on `/` folder marker!
+                        if src_decoded.ends_with('/') {
+                            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        let src_bytes = st
+                            .get(&src_decoded)
+                            .and_then(|v| v.last())
+                            .filter(|v| !v.is_delete_marker)
+                            .map(|v| v.data.clone());
+                        if let Some(data) = src_bytes {
+                            let vid = if versioned {
+                                next_vid += 1;
+                                format!("v{next_vid}")
+                            } else {
+                                "null".to_string()
+                            };
+                            let entry = st.entry(key).or_default();
+                            if !versioned {
+                                entry.clear();
+                            }
+                            entry.push(MockVersion {
+                                vid,
+                                data,
+                                is_delete_marker: false,
+                            });
+                            let body_xml = "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body_xml.len(),
+                                body_xml
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    } else {
+                        let vid = if versioned {
+                            next_vid += 1;
+                            format!("v{next_vid}")
+                        } else {
+                            "null".to_string()
+                        };
+                        let entry = st.entry(key).or_default();
+                        if !versioned {
+                            entry.clear();
+                        }
+                        entry.push(MockVersion {
+                            vid,
+                            data: body,
+                            is_delete_marker: false,
+                        });
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"123\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                } else if method == "GET" {
+                    // Simulate strict S3 rejecting GET on `/` directory marker!
+                    if key.ends_with('/') {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    if let Some(v) = st.get(&key).and_then(|vers| vers.last()).filter(|v| !v.is_delete_marker) {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            v.data.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&v.data);
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                } else if method == "DELETE" {
+                    if let Some(vid) = qmap.get("versionId") {
+                        if let Some(vers) = st.get_mut(&key) {
+                            vers.retain(|v| &v.vid != vid);
+                            if vers.is_empty() {
+                                st.remove(&key);
+                            }
+                        }
+                    } else if versioned {
+                        next_vid += 1;
+                        let dm_vid = format!("v{next_vid}");
+                        st.entry(key).or_default().push(MockVersion {
+                            vid: dm_vid,
+                            data: Vec::new(),
+                            is_delete_marker: true,
+                        });
+                    } else {
+                        st.remove(&key);
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), store)
+    }
+
+    #[test]
+    fn test_create_and_rename_folder_removes_old_folder_on_versioned_ceph_s3() {
+        let (endpoint, store) = spawn_mock_ceph_s3(true);
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint,
+                region: "hn".to_string(),
+                access_key: "test".to_string(),
+                secret_key: "secret".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+        let cache_dir = std::env::temp_dir().join(format!("vps3_fs_test_{}", std::process::id()));
+        let disk_cache = Arc::new(DiskCache::new(cache_dir.clone(), 16, false));
+        let fs = S3FileSystem::new(
+            client,
+            "testbucket".to_string(),
+            String::new(),
+            "Test".to_string(),
+            false,
+            30,
+            8,
+            2,
+            0,
+            false,
+            ".trash".to_string(),
+            disk_cache,
+            None,
+        );
+
+        let old_name = U16CString::from_str("\\New folder").unwrap();
+        let new_name = U16CString::from_str("\\Project & Docs").unwrap();
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+
+        // 1. Explorer creates "New folder"
+        let ctx = fs
+            .create(
+                &old_name,
+                FILE_DIRECTORY_FILE,
+                0,
+                0,
+                None,
+                0,
+                None,
+                false,
+                &mut oi,
+            )
+            .expect("create New folder should succeed");
+        assert!(store.lock().unwrap().contains_key("New folder/"));
+
+        // 2. Explorer immediately renames "New folder" -> "Project & Docs" while handle `ctx` is still open
+        fs.rename(&ctx, &old_name, &new_name, false)
+            .expect("rename folder should succeed");
+
+        // Context key updated to new folder
+        assert_eq!(ctx.key_str(), "Project & Docs");
+
+        // 3. Close handle (simulating Explorer closing directory handle after rename)
+        fs.cleanup(&ctx, None, 0);
+        fs.close(ctx);
+
+        // 4. Verify S3 store has ONLY "Project & Docs/" and ZERO versions/markers of "New folder/"!
+        {
+            let st = store.lock().unwrap();
+            assert!(
+                !st.contains_key("New folder/"),
+                "Old folder marker + all versions MUST be completely removed from S3, got: {:?}",
+                st.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                st.contains_key("Project & Docs/"),
+                "New folder marker must exist on S3"
+            );
+            assert_eq!(st.len(), 1);
+        }
+
+        // 5. Verify directory listing on root shows ONLY "Project & Docs"
+        let root_entries = fs.list_dir("").expect("list root");
+        let names: Vec<String> = root_entries.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["Project & Docs".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

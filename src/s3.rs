@@ -217,6 +217,18 @@ impl S3Client {
         Ok(())
     }
 
+    pub fn delete_folder_marker(&self, bucket: &str, marker_key: &str) -> Result<(), String> {
+        self.delete_object(bucket, marker_key)?;
+        if let Ok(versions) = self.list_object_versions(bucket, marker_key) {
+            for v in versions {
+                if v.key == marker_key && !v.version_id.is_empty() && v.version_id != "null" {
+                    let _ = self.delete_object_version(bucket, marker_key, &v.version_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn copy_object(&self, bucket: &str, src_key: &str, dst_key: &str) -> Result<(), String> {
         let copy_src = format!("/{}/{}", bucket, uri_encode_path(src_key));
         let extra = [("x-amz-copy-source", copy_src.as_str())];
@@ -686,6 +698,7 @@ fn parse_list_objects_v2(xml: &str) -> Result<ListPage, String> {
     let mut current_tag = String::new();
 
     let mut cur_key = String::new();
+    let mut cur_prefix = String::new();
     let mut cur_size: u64 = 0;
     let mut cur_ft: u64 = 0;
 
@@ -700,6 +713,9 @@ fn parse_list_objects_v2(xml: &str) -> Result<ListPage, String> {
                     cur_ft = now_filetime();
                 } else if name == "CommonPrefixes" {
                     in_common_prefixes = true;
+                    cur_prefix.clear();
+                } else if in_common_prefixes && name == "Prefix" {
+                    cur_prefix.clear();
                 }
                 current_tag = name;
             }
@@ -716,6 +732,11 @@ fn parse_list_objects_v2(xml: &str) -> Result<ListPage, String> {
                             is_dir,
                         });
                     }
+                } else if in_common_prefixes && name == "Prefix" {
+                    if !cur_prefix.is_empty() {
+                        folders.push(cur_prefix.clone());
+                    }
+                    cur_prefix.clear();
                 } else if name == "CommonPrefixes" {
                     in_common_prefixes = false;
                 }
@@ -723,21 +744,24 @@ fn parse_list_objects_v2(xml: &str) -> Result<ListPage, String> {
             }
             Ok(Event::Text(e)) => {
                 let text = e.unescape().map_err(|e| format!("XML text: {e}"))?;
-                let val = text.trim();
-                if in_contents {
-                    match current_tag.as_str() {
-                        "Key" => cur_key = val.to_string(),
-                        "Size" => cur_size = val.parse::<u64>().unwrap_or(0),
-                        "LastModified" => cur_ft = parse_iso8601_to_filetime(val),
-                        _ => {}
-                    }
+                if in_contents && current_tag == "Key" {
+                    cur_key.push_str(&text);
                 } else if in_common_prefixes && current_tag == "Prefix" {
-                    folders.push(val.to_string());
+                    cur_prefix.push_str(&text);
                 } else {
-                    match current_tag.as_str() {
-                        "IsTruncated" => is_truncated = val.eq_ignore_ascii_case("true"),
-                        "NextContinuationToken" => next_token = Some(val.to_string()),
-                        _ => {}
+                    let val = text.trim();
+                    if in_contents {
+                        match current_tag.as_str() {
+                            "Size" => cur_size = val.parse::<u64>().unwrap_or(0),
+                            "LastModified" => cur_ft = parse_iso8601_to_filetime(val),
+                            _ => {}
+                        }
+                    } else {
+                        match current_tag.as_str() {
+                            "IsTruncated" => is_truncated = val.eq_ignore_ascii_case("true"),
+                            "NextContinuationToken" => next_token = Some(val.to_string()),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -859,22 +883,25 @@ fn parse_list_versions(xml: &str) -> Result<ListVersionsPage, String> {
             }
             Ok(Event::Text(e)) => {
                 let text = e.unescape().map_err(|e| format!("XML text: {e}"))?;
-                let val = text.trim();
-                if in_version || in_delete_marker {
-                    match current_tag.as_str() {
-                        "Key" => cur_key = val.to_string(),
-                        "VersionId" => cur_vid = val.to_string(),
-                        "IsLatest" => cur_is_latest = val.eq_ignore_ascii_case("true"),
-                        "LastModified" => cur_last_mod = val.to_string(),
-                        "Size" => cur_size = val.parse::<u64>().unwrap_or(0),
-                        _ => {}
-                    }
+                if (in_version || in_delete_marker) && current_tag == "Key" {
+                    cur_key.push_str(&text);
                 } else {
-                    match current_tag.as_str() {
-                        "IsTruncated" => is_truncated = val.eq_ignore_ascii_case("true"),
-                        "NextKeyMarker" => next_key_marker = Some(val.to_string()),
-                        "NextVersionIdMarker" => next_version_id_marker = Some(val.to_string()),
-                        _ => {}
+                    let val = text.trim();
+                    if in_version || in_delete_marker {
+                        match current_tag.as_str() {
+                            "VersionId" => cur_vid = val.to_string(),
+                            "IsLatest" => cur_is_latest = val.eq_ignore_ascii_case("true"),
+                            "LastModified" => cur_last_mod = val.to_string(),
+                            "Size" => cur_size = val.parse::<u64>().unwrap_or(0),
+                            _ => {}
+                        }
+                    } else {
+                        match current_tag.as_str() {
+                            "IsTruncated" => is_truncated = val.eq_ignore_ascii_case("true"),
+                            "NextKeyMarker" => next_key_marker = Some(val.to_string()),
+                            "NextVersionIdMarker" => next_version_id_marker = Some(val.to_string()),
+                            _ => {}
+                        }
                     }
                 }
             }

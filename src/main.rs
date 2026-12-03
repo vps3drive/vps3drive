@@ -556,6 +556,7 @@ impl AppController {
                 .case_preserved_names(true)
                 .unicode_on_disk(true)
                 .persistent_acls(false)
+                .supports_posix_unlink_rename(true)
                 .read_only_volume(drive.read_only);
 
             let mut host = match FileSystemHost::new(params, SharedFs(fs_ref)) {
@@ -1346,7 +1347,9 @@ fn main() {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "unknown".to_string());
-            log_debug(&format!("IPC recv: {cmd_name}"));
+            if cmd_name != "get_transfers" {
+                log_debug(&format!("IPC recv: {cmd_name}"));
+            }
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(body));
         })
         .build(&window)
@@ -2226,7 +2229,7 @@ fn main() {
                                         let t0 = std::time::Instant::now();
                                         let res = S3Client::new(cfg)
                                             .and_then(|c| c.list_buckets())
-                                            .map(|b| format!("Connected ({} ms) â€” {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
+                                            .map(|b| format!("Connected ({} ms) Ã¢â‚¬â€ {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
                                         let _ = p.send_event(UserEvent::AccountTested(res));
                                     });
                                 }
