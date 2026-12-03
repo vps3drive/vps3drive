@@ -155,7 +155,7 @@ fn main() {
                 let pregen = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
                     .join("src")
                     .join("bindings.rs");
-                if target_arch == "x86_64" && pregen.exists() {
+                if (target_arch == "x86_64" || target_arch == "aarch64") && pregen.exists() {
                     println!(
                         "cargo:warning=bindgen failed ({err}); using pre-generated src/bindings.rs"
                     );

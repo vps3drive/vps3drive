@@ -13,13 +13,19 @@ DefaultGroupName=VPS3Drive
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..
+#ifdef IsArm64
+OutputBaseFilename=VPS3Drive-Rust-Setup-v{#MyAppVersion}-arm64
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 OutputBaseFilename=VPS3Drive-Rust-Setup-v{#MyAppVersion}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 SetupIconFile=..\assets\vps3drive.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 CloseApplications=yes
 

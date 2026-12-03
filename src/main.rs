@@ -1054,10 +1054,12 @@ fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, St
     let mut dl_url = None;
     let mut asset_size = 0u64;
     if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        let want_arm64 = cfg!(target_arch = "aarch64");
         for a in assets {
             if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
                 let lower = u.to_ascii_lowercase();
-                if lower.contains("rust") && lower.ends_with(".exe") {
+                let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
+                if lower.contains("rust") && lower.ends_with(".exe") && is_arm_asset == want_arm64 {
                     dl_url = Some(u.to_string());
                     asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                     break;
@@ -1067,7 +1069,9 @@ fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, St
         if dl_url.is_none() {
             for a in assets {
                 if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
-                    if u.to_ascii_lowercase().ends_with(".exe") {
+                    let lower = u.to_ascii_lowercase();
+                    let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
+                    if lower.ends_with(".exe") && is_arm_asset == want_arm64 {
                         dl_url = Some(u.to_string());
                         asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
                         break;
@@ -2282,6 +2286,11 @@ mod tests {
             "tag_name": "v1.2.0",
             "html_url": "https://github.com/vps3drive/vps3drive/releases/tag/v1.2.0",
             "assets": [
+                {
+                    "name": "VPS3Drive-Rust-Setup-v1.2.0-arm64.exe",
+                    "size": 4900000,
+                    "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0-arm64.exe"
+                },
                 {
                     "name": "VPS3Drive-Rust-v1.2.0-win-x64-portable.zip",
                     "size": 3534814,

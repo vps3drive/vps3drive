@@ -1,0 +1,161 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish to GitHub Releases'
+        type: boolean
+        default: false
+      version:
+        description: 'Release version (leave blank to read Cargo.toml)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-pc-windows-msvc
+            pkg_arch: x64
+            wv2_dir: x64
+            winfsp_dll: winfsp-x64.dll
+            iscc_extra: ""
+          - arch: aarch64
+            target: aarch64-pc-windows-msvc
+            pkg_arch: arm64
+            wv2_dir: arm64
+            winfsp_dll: winfsp-a64.dll
+            iscc_extra: "/DIsArm64=1"
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $inputVer = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+          $refName = "${{ github.ref_name }}"
+          if ($inputVer -match '^\d+\.\d+\.\d+') {
+            $ver = $inputVer
+            $tag = "v$ver"
+          } elseif ($refName -match '^v(\d+\.\d+\.\d+)') {
+            $ver = $Matches[1]
+            $tag = $refName
+          } else {
+            $cargo = Get-Content "Cargo.toml" -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "1.0.0"
+            }
+            $tag = "v$ver"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Install WinFsp SDK
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "installer\deps" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi" -OutFile "installer\deps\winfsp.msi"
+          Start-Process msiexec.exe -ArgumentList "/i installer\deps\winfsp.msi ADDLOCAL=ALL /qn /norestart" -Wait
+
+      - name: Run Unit Tests
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) { $env:LIBCLANG_PATH = $llvmBin }
+          cargo test --no-run --target ${{ matrix.target }}
+          $wv2Dir = (Get-ChildItem -Path "target\${{ matrix.target }}\debug\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Select-Object -First 1).DirectoryName
+          $env:PATH = "C:\Program Files (x86)\WinFsp\bin;$wv2Dir;" + $env:PATH
+          cargo test --target ${{ matrix.target }}
+
+      - name: Build & Package (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) { $env:LIBCLANG_PATH = $llvmBin }
+          cargo build --release --target ${{ matrix.target }}
+
+          New-Item -ItemType Directory -Force -Path "publish\win-x64", "dist" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\vps3drive-rust.exe" "publish\win-x64\" -Force
+          Copy-Item "C:\Program Files (x86)\WinFsp\bin\${{ matrix.winfsp_dll }}" "publish\win-x64\" -Force
+
+          $wv2Loader = Get-ChildItem -Path "target\${{ matrix.target }}\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match "\\${{ matrix.wv2_dir }}\\" } |
+            Select-Object -First 1
+          if (-not $wv2Loader) { throw "WebView2Loader.dll (${{ matrix.wv2_dir }}) not found" }
+          Copy-Item $wv2Loader.FullName "publish\win-x64\" -Force
+
+          $zipName = "dist\VPS3Drive-Rust-${{ steps.version.outputs.tag }}-win-${{ matrix.pkg_arch }}-portable.zip"
+          Copy-Item "installer\deps\winfsp.msi" "publish\win-x64\winfsp.msi" -Force
+          Compress-Archive -Path publish/win-x64/* -DestinationPath $zipName -Force
+          Remove-Item "publish\win-x64\winfsp.msi" -Force
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $isccArgs = @("/DMyAppVersion=${{ steps.version.outputs.version }}")
+          if ("${{ matrix.iscc_extra }}" -ne "") {
+            $isccArgs += "${{ matrix.iscc_extra }}"
+          }
+          $isccArgs += "installer\VPS3Drive-Rust.iss"
+          & $iscc @isccArgs
+          Get-ChildItem -Path "." -Filter "VPS3Drive-Rust-Setup-*.exe" | Move-Item -Destination "dist\" -Force
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VPS3Drive-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Release the Packages
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          files: artifacts/*
+          generate_release_notes: true
