@@ -106,6 +106,16 @@ jobs:
           if (Test-Path $llvmBin) { $env:LIBCLANG_PATH = $llvmBin }
           cargo build --release --target ${{ matrix.target }}
 
+          $exePath = "target\${{ matrix.target }}\release\vps3drive-rust.exe"
+          $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
+          if (Test-Path $objdump) {
+            $deps = & $objdump -p $exePath | Select-String "DLL Name:"
+            $deps | ForEach-Object { Write-Host $_ }
+            if ($deps | Where-Object { $_ -match "(?i)vcruntime|msvcp" }) {
+              throw "Binary dynamically links VC++ Redistributable! Expected static CRT."
+            }
+          }
+
           New-Item -ItemType Directory -Force -Path "publish\win-x64", "dist" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\vps3drive-rust.exe" "publish\win-x64\" -Force
           Copy-Item "C:\Program Files (x86)\WinFsp\bin\${{ matrix.winfsp_dll }}" "publish\win-x64\" -Force
