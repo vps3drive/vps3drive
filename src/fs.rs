@@ -365,34 +365,90 @@ impl S3FileSystem {
         Ok(children)
     }
 
-    fn get_meta(&self, key: &str) -> Result<Option<CachedMeta>, String> {
+    fn get_meta_resolved(&self, key: &str) -> Result<Option<(String, CachedMeta)>, String> {
         if self.is_root_key(key) {
-            return Ok(Some(CachedMeta {
-                is_dir: true,
-                size: 0,
-                last_modified: now_filetime(),
-            }));
+            return Ok(Some((
+                key.to_string(),
+                CachedMeta {
+                    is_dir: true,
+                    size: 0,
+                    last_modified: now_filetime(),
+                },
+            )));
         }
 
         if let Ok(mc) = self.meta_cache.lock() {
-            if let Some((ts, cached)) = mc.get(key) {
+            if let Some((ts, Some(cached))) = mc.get(key) {
                 if ts.elapsed() < self.cache_ttl {
-                    return Ok(cached.clone());
+                    return Ok(Some((key.to_string(), cached.clone())));
                 }
             }
         }
 
-        let parent = Self::parent_dir(key);
+        let parent_raw = Self::parent_dir(key);
+        let real_parent = if parent_raw.is_empty() || self.is_root_key(&parent_raw) {
+            parent_raw
+        } else if let Some((rp, pmeta)) = self.get_meta_resolved(&parent_raw)? {
+            if !pmeta.is_dir {
+                return Ok(None);
+            }
+            rp
+        } else {
+            return Ok(None);
+        };
+
         let name = key.rsplit('/').next().unwrap_or(key);
-        let children = self.list_dir(&parent)?;
-        if let Some((_, meta)) = children.into_iter().find(|(n, _)| n == name) {
-            return Ok(Some(meta));
+        let children = self.list_dir(&real_parent)?;
+
+        if let Some((real_name, meta)) = children.iter().find(|(n, _)| n == name) {
+            let real_key = if real_parent.is_empty() {
+                real_name.clone()
+            } else {
+                format!("{real_parent}/{real_name}")
+            };
+            return Ok(Some((real_key, meta.clone())));
+        }
+
+        let name_lower = name.to_lowercase();
+        if let Some((real_name, meta)) = children
+            .into_iter()
+            .find(|(n, _)| n.to_lowercase() == name_lower)
+        {
+            let real_key = if real_parent.is_empty() {
+                real_name
+            } else {
+                format!("{real_parent}/{real_name}")
+            };
+            return Ok(Some((real_key, meta)));
         }
 
         if let Ok(mut mc) = self.meta_cache.lock() {
             mc.insert(key.to_string(), (Instant::now(), None));
         }
         Ok(None)
+    }
+
+    fn resolve_key_preserving_parent_case(&self, raw_key: &str) -> String {
+        if self.is_root_key(raw_key) || raw_key.is_empty() {
+            return raw_key.to_string();
+        }
+        let parent_raw = Self::parent_dir(raw_key);
+        let leaf = raw_key.rsplit('/').next().unwrap_or(raw_key);
+        if parent_raw.is_empty() || self.is_root_key(&parent_raw) {
+            if parent_raw.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{parent_raw}/{leaf}")
+            }
+        } else if let Ok(Some((real_parent, _))) = self.get_meta_resolved(&parent_raw) {
+            format!("{real_parent}/{leaf}")
+        } else {
+            raw_key.to_string()
+        }
+    }
+
+    fn get_meta(&self, key: &str) -> Result<Option<CachedMeta>, String> {
+        Ok(self.get_meta_resolved(key)?.map(|(_, m)| m))
     }
 
     fn fill_file_info(&self, meta: &CachedMeta, info: &mut FileInfo) {
@@ -620,9 +676,9 @@ impl FileSystemContext for S3FileSystem {
         _granted_access: FILE_ACCESS_RIGHTS,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
-        let key = self.normalize_key(file_name);
-        let meta = self
-            .get_meta(&key)
+        let raw_key = self.normalize_key(file_name);
+        let (real_key, meta) = self
+            .get_meta_resolved(&raw_key)
             .map_err(|_| STATUS_OBJECT_PATH_NOT_FOUND)?
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
 
@@ -630,7 +686,7 @@ impl FileSystemContext for S3FileSystem {
         let del_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0 && !self.read_only;
 
         Ok(S3FileContext {
-            key: Mutex::new(key),
+            key: Mutex::new(real_key),
             is_dir: meta.is_dir,
             dir_buffer: DirBuffer::new(),
             state: Mutex::new(FileState {
@@ -658,12 +714,13 @@ impl FileSystemContext for S3FileSystem {
         if self.read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
-        let key = self.normalize_key(file_name);
-        if self.is_root_key(&key) {
+        let raw_key = self.normalize_key(file_name);
+        if self.is_root_key(&raw_key) {
             return Err(STATUS_ACCESS_DENIED.into());
         }
+        let key = self.resolve_key_preserving_parent_case(&raw_key);
 
-        if let Ok(Some(_)) = self.get_meta(&key) {
+        if let Ok(Some(_)) = self.get_meta_resolved(&key) {
             return Err(STATUS_OBJECT_NAME_COLLISION.into());
         }
 
@@ -1176,15 +1233,32 @@ impl FileSystemContext for S3FileSystem {
         if self.read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
-        let old_key = self.normalize_key(file_name);
-        let new_key = self.normalize_key(new_file_name);
+        let raw_old = self.normalize_key(file_name);
+        let ctx_key = context.key_str();
+        let old_key = if !ctx_key.is_empty()
+            && !self.is_root_key(&ctx_key)
+            && ctx_key.to_lowercase() == raw_old.to_lowercase()
+        {
+            ctx_key
+        } else {
+            self.get_meta_resolved(&raw_old)
+                .ok()
+                .flatten()
+                .map(|(rk, _)| rk)
+                .unwrap_or(raw_old)
+        };
+
+        let raw_new = self.normalize_key(new_file_name);
+        let new_key = self.resolve_key_preserving_parent_case(&raw_new);
         if old_key == new_key || new_key.is_empty() {
             return Ok(());
         }
 
         if !replace_if_exists {
-            if let Ok(Some(_)) = self.get_meta(&new_key) {
-                return Err(STATUS_OBJECT_NAME_COLLISION.into());
+            if let Ok(Some((existing_key, _))) = self.get_meta_resolved(&new_key) {
+                if existing_key.to_lowercase() != old_key.to_lowercase() {
+                    return Err(STATUS_OBJECT_NAME_COLLISION.into());
+                }
             }
         }
 
@@ -1677,9 +1751,10 @@ mod tests {
             .expect("create New folder should succeed");
         assert!(store.lock().unwrap().contains_key("New folder/"));
 
-        // 2. Explorer immediately renames "New folder" -> "Project & Docs" while handle `ctx` is still open
-        fs.rename(&ctx, &old_name, &new_name, false)
-            .expect("rename folder should succeed");
+        // 2. WinFsp kernel driver passes UPPERCASE `file_name` ("\\NEW FOLDER") when case_sensitive_search=false!
+        let winfsp_upper_old = U16CString::from_str("\\NEW FOLDER").unwrap();
+        fs.rename(&ctx, &winfsp_upper_old, &new_name, false)
+            .expect("rename folder should succeed even when WinFsp uppercases file_name");
 
         // Context key updated to new folder
         assert_eq!(ctx.key_str(), "Project & Docs");
