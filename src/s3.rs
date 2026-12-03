@@ -119,6 +119,42 @@ impl S3Client {
         Ok((entries, folders))
     }
 
+    pub fn list_objects_recursive(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<S3Entry>, String> {
+        let mut entries = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        loop {
+            let mut query = vec![
+                ("list-type", "2".to_string()),
+                ("prefix", prefix.to_string()),
+                ("max-keys", "1000".to_string()),
+            ];
+            if let Some(tok) = &continuation {
+                query.push(("continuation-token", tok.clone()));
+            }
+            let query_refs: Vec<(&str, &str)> =
+                query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+            let resp = self.signed_request(Method::GET, bucket, "", &query_refs, &[], None)?;
+            let body = resp.text().map_err(|e| format!("Read body failed: {e}"))?;
+            let page = parse_list_objects_v2(&body)?;
+            entries.extend(page.entries);
+
+            if page.is_truncated {
+                if let Some(next) = page.next_token {
+                    continuation = Some(next);
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(entries)
+    }
+
     pub fn head_object(&self, bucket: &str, key: &str) -> Result<Option<S3ObjectMeta>, String> {
         let resp = self.signed_request_raw(Method::HEAD, bucket, key, &[], &[], None)?;
         if resp.status().as_u16() == 404 {

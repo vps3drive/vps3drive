@@ -1089,7 +1089,7 @@ impl FileSystemContext for S3FileSystem {
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        let delete_flag = (flags & FspCleanupDelete) != 0;
+        let delete_flag = (flags & (FspCleanupDelete as u32)) != 0;
         if let Ok(mut state) = context.state.lock() {
             if state.delete_on_close || delete_flag {
                 if let WriteBackend::Streaming {
@@ -1151,11 +1151,14 @@ impl FileSystemContext for S3FileSystem {
         if context.is_dir {
             let old_marker = format!("{old_key}/");
             let new_marker = format!("{new_key}/");
-            let (objs, _) = self
+            let objs = self
                 .client
-                .list_objects(&self.bucket, &old_marker)
+                .list_objects_recursive(&self.bucket, &old_marker)
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
-            let _ = self.client.put_object(&self.bucket, &new_marker, &[]);
+            self.client
+                .put_object(&self.bucket, &new_marker, &[])
+                .map_err(|_| STATUS_ACCESS_DENIED)?;
+            let mut deleted_old_marker = false;
             for obj in objs {
                 if let Some(suffix) = obj.key.strip_prefix(&old_marker) {
                     let dst = format!("{new_marker}{suffix}");
@@ -1168,10 +1171,19 @@ impl FileSystemContext for S3FileSystem {
                             .put_object(&self.bucket, &dst, &data)
                             .map_err(|_| STATUS_ACCESS_DENIED)?;
                     }
-                    let _ = self.client.delete_object(&self.bucket, &obj.key);
+                    self.client
+                        .delete_object(&self.bucket, &obj.key)
+                        .map_err(|_| STATUS_ACCESS_DENIED)?;
+                    if obj.key == old_marker {
+                        deleted_old_marker = true;
+                    }
                 }
             }
-            let _ = self.client.delete_object(&self.bucket, &old_marker);
+            if !deleted_old_marker {
+                self.client
+                    .delete_object(&self.bucket, &old_marker)
+                    .map_err(|_| STATUS_ACCESS_DENIED)?;
+            }
         } else {
             if self.client.copy_object(&self.bucket, &old_key, &new_key).is_err() {
                 let data = self
@@ -1182,13 +1194,13 @@ impl FileSystemContext for S3FileSystem {
                     .put_object(&self.bucket, &new_key, &data)
                     .map_err(|_| STATUS_ACCESS_DENIED)?;
             }
-            let _ = self.client.delete_object(&self.bucket, &old_key);
+            self.client
+                .delete_object(&self.bucket, &old_key)
+                .map_err(|_| STATUS_ACCESS_DENIED)?;
         }
 
-        self.disk_cache.invalidate_prefix(&self.bucket, &old_key);
-        self.disk_cache.invalidate_prefix(&self.bucket, &new_key);
-        self.invalidate_path(&old_key);
-        self.invalidate_path(&new_key);
+        self.purge_path_cache(&old_key);
+        self.purge_path_cache(&new_key);
         Ok(())
     }
 
