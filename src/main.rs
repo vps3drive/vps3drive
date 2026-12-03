@@ -266,12 +266,24 @@ struct UiStatePayload<'a> {
     logs: &'a [String],
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Debug)]
 struct UpdateInfo {
     update_available: bool,
     current_version: String,
     latest_version: String,
     download_url: String,
+    html_url: String,
+    asset_size_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Debug)]
+struct UpdateProgressPayload {
+    status: String,
+    version: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    percent: f64,
+    error: Option<String>,
 }
 
 struct ActiveMount {
@@ -296,6 +308,8 @@ enum UserEvent {
     AccountTested(Result<String, String>),
     PrefixBrowsed(Result<Vec<String>, String>),
     UpdateChecked(bool, Result<UpdateInfo, String>),
+    UpdateProgress(UpdateProgressPayload),
+    LaunchInstaller(PathBuf),
     VersionsLoaded(Result<Vec<S3VersionEntry>, String>),
     VersionActionDone(Result<String, String>),
     TrashLoaded(Result<Vec<TrashEntryView>, String>),
@@ -1025,8 +1039,56 @@ fn parse_semver3(s: &str) -> (u32, u32, u32) {
     )
 }
 
+fn parse_github_release_json(body: &str, current: &str) -> Result<UpdateInfo, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let html_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/vps3drive/vps3drive/releases")
+        .to_string();
+    let mut dl_url = None;
+    let mut asset_size = 0u64;
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
+                let lower = u.to_ascii_lowercase();
+                if lower.contains("rust") && lower.ends_with(".exe") {
+                    dl_url = Some(u.to_string());
+                    asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    break;
+                }
+            }
+        }
+        if dl_url.is_none() {
+            for a in assets {
+                if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
+                    if u.to_ascii_lowercase().ends_with(".exe") {
+                        dl_url = Some(u.to_string());
+                        asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let update_available = !tag.is_empty() && parse_semver3(&tag) > parse_semver3(current);
+    Ok(UpdateInfo {
+        update_available,
+        current_version: current.to_string(),
+        latest_version: tag,
+        download_url: dl_url.unwrap_or_else(|| html_url.clone()),
+        html_url,
+        asset_size_bytes: asset_size,
+    })
+}
+
 fn check_github_updates() -> Result<UpdateInfo, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
+    let current = env!("CARGO_PKG_VERSION");
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -1041,35 +1103,142 @@ fn check_github_updates() -> Result<UpdateInfo, String> {
         return Err(format!("GitHub API returned {}", resp.status()));
     }
     let body = resp.text().map_err(|e| e.to_string())?;
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let html_url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/vps3drive/vps3drive/releases")
-        .to_string();
-    let mut dl_url = None;
-    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-        for a in assets {
-            if let Some(u) = a.get("browser_download_url").and_then(|v| v.as_str()) {
-                if u.to_ascii_lowercase().contains("rust") && u.to_ascii_lowercase().ends_with(".exe") {
-                    dl_url = Some(u.to_string());
-                    break;
-                }
+    parse_github_release_json(&body, current)
+}
+
+fn download_file_with_progress<F>(
+    url: &str,
+    dest_path: &std::path::Path,
+    fallback_total: u64,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64, f64),
+{
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut resp = client
+        .get(url)
+        .header("User-Agent", format!("VPS3Drive-Rust/{current}"))
+        .send()
+        .map_err(|e| format!("Download connection failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download server returned HTTP {}", resp.status()));
+    }
+
+    let content_len = resp.content_length().unwrap_or(0);
+    let total_bytes = if content_len > 0 {
+        content_len
+    } else {
+        fallback_total
+    };
+
+    if let Some(parent) = dest_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let part_path = dest_path.with_extension("exe.part");
+    let _ = std::fs::remove_file(&part_path);
+
+    let mut file =
+        std::fs::File::create(&part_path).map_err(|e| format!("Cannot create temp file: {e}"))?;
+
+    on_progress(0, total_bytes, 0.0);
+
+    let mut downloaded: u64 = 0;
+    let mut buf = [0u8; 65536];
+    let mut last_emit = std::time::Instant::now();
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err("__CANCELLED__".to_string());
+        }
+
+        let n = match resp.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("Network read error: {e}"));
             }
+        };
+
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("Disk write error: {e}"));
+        }
+
+        downloaded += n as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(60) {
+            let pct = if total_bytes > 0 {
+                ((downloaded as f64 * 100.0) / (total_bytes as f64)).min(99.9)
+            } else {
+                0.0
+            };
+            on_progress(downloaded, total_bytes, pct);
+            last_emit = std::time::Instant::now();
         }
     }
-    let update_available = !tag.is_empty() && parse_semver3(&tag) > parse_semver3(&current);
-    Ok(UpdateInfo {
-        update_available,
-        current_version: current,
-        latest_version: tag,
-        download_url: dl_url.unwrap_or(html_url),
-    })
+
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Flush error: {e}"));
+    }
+    drop(file);
+
+    if downloaded == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is empty".to_string());
+    }
+    if content_len > 0 && downloaded != content_len {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "Incomplete download ({downloaded} / {content_len} bytes)"
+        ));
+    }
+
+    let _ = std::fs::remove_file(dest_path);
+    std::fs::rename(&part_path, dest_path)
+        .map_err(|e| format!("Failed to finalize installer file: {e}"))?;
+
+    let final_total = if total_bytes > 0 {
+        total_bytes.max(downloaded)
+    } else {
+        downloaded
+    };
+    on_progress(downloaded, final_total, 100.0);
+    Ok(downloaded)
+}
+
+fn launch_installer(installer_path: &std::path::Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = HSTRING::from("open");
+    let file = HSTRING::from(installer_path.as_os_str());
+    let params = HSTRING::from("/SILENT");
+    let res = unsafe { ShellExecuteW(None, &verb, &file, &params, None, SW_SHOWNORMAL) };
+    let code = res.0 as isize;
+    if code <= 32 {
+        return Err(format!(
+            "Installer launch was cancelled or failed (ShellExecute code {code})"
+        ));
+    }
+    Ok(())
 }
 
 fn create_tray_icon() -> Icon {
@@ -1166,7 +1335,12 @@ fn main() {
             let body = req.body().to_string();
             let cmd_name = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
-                .and_then(|v| v.get("type").or_else(|| v.get("cmd")).and_then(|c| c.as_str()).map(str::to_string))
+                .and_then(|v| {
+                    v.get("type")
+                        .or_else(|| v.get("cmd"))
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                })
                 .unwrap_or_else(|| "unknown".to_string());
             log_debug(&format!("IPC recv: {cmd_name}"));
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(body));
@@ -1259,6 +1433,9 @@ fn main() {
             ctrl.mount_drive(&id, proxy.clone());
         }
     }
+
+    let update_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let update_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1365,6 +1542,37 @@ fn main() {
                     };
                     let _ = webview.evaluate_script(&js);
                 }
+                UserEvent::UpdateProgress(payload) => {
+                    let p_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+                    let _ = webview.evaluate_script(&format!("window.onUpdateProgress({p_json});"));
+                }
+                UserEvent::LaunchInstaller(installer_path) => {
+                    match launch_installer(&installer_path) {
+                        Ok(()) => {
+                            ctrl.log(format!(
+                                "Launching update installer {} and exiting...",
+                                installer_path.display()
+                            ));
+                            ctrl.unmount_all();
+                            *control_flow = ControlFlow::Exit;
+                        }
+                        Err(err) => {
+                            ctrl.log(format!("Update installer launch failed: {err}"));
+                            let payload = UpdateProgressPayload {
+                                status: "error".to_string(),
+                                version: String::new(),
+                                downloaded_bytes: 0,
+                                total_bytes: 0,
+                                percent: 0.0,
+                                error: Some(err),
+                            };
+                            if let Ok(p_json) = serde_json::to_string(&payload) {
+                                let _ = webview.evaluate_script(&format!("window.onUpdateProgress({p_json});"));
+                            }
+                            let _ = webview.evaluate_script(&ctrl.state_script());
+                        }
+                    }
+                }
                 UserEvent::ShellContextCommand { action, path, reply_tx } => {
                     let reply = ctrl.handle_shell_context(&action, &path, &webview, &window);
                     let _ = reply_tx.send(reply);
@@ -1445,6 +1653,116 @@ fn main() {
                                 std::thread::spawn(move || {
                                     let _ = p.send_event(UserEvent::UpdateChecked(true, check_github_updates()));
                                 });
+                            }
+                            "start_update" => {
+                                use std::sync::atomic::Ordering;
+                                let dl_url = val
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let ver = val
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("latest")
+                                    .trim()
+                                    .to_string();
+                                let expected_size = val
+                                    .get("size")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+
+                                if dl_url.is_empty() || !dl_url.to_ascii_lowercase().ends_with(".exe") {
+                                    if !dl_url.is_empty() {
+                                        let _ = Command::new("cmd").args(["/c", "start", "", &dl_url]).spawn();
+                                    }
+                                } else if !update_running.swap(true, Ordering::SeqCst) {
+                                    update_cancel.store(false, Ordering::SeqCst);
+                                    let cancel_ref = Arc::clone(&update_cancel);
+                                    let running_ref = Arc::clone(&update_running);
+                                    let p = proxy.clone();
+                                    ctrl.log(format!("Downloading update {ver}..."));
+                                    let _ = webview.evaluate_script(&ctrl.state_script());
+
+                                    std::thread::spawn(move || {
+                                        let safe_ver: String = ver
+                                            .chars()
+                                            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                                            .collect();
+                                        let dest = std::env::temp_dir()
+                                            .join(format!("VPS3Drive-Rust-Setup-{safe_ver}.exe"));
+
+                                        let ver_cb = ver.clone();
+                                        let p_cb = p.clone();
+                                        let res = download_file_with_progress(
+                                            &dl_url,
+                                            &dest,
+                                            expected_size,
+                                            &cancel_ref,
+                                            move |dl, tot, pct| {
+                                                let _ = p_cb.send_event(UserEvent::UpdateProgress(
+                                                    UpdateProgressPayload {
+                                                        status: "downloading".to_string(),
+                                                        version: ver_cb.clone(),
+                                                        downloaded_bytes: dl,
+                                                        total_bytes: tot,
+                                                        percent: pct,
+                                                        error: None,
+                                                    },
+                                                ));
+                                            },
+                                        );
+
+                                        running_ref.store(false, Ordering::SeqCst);
+
+                                        match res {
+                                            Ok(bytes) => {
+                                                let _ = p.send_event(UserEvent::UpdateProgress(
+                                                    UpdateProgressPayload {
+                                                        status: "installing".to_string(),
+                                                        version: ver,
+                                                        downloaded_bytes: bytes,
+                                                        total_bytes: bytes,
+                                                        percent: 100.0,
+                                                        error: None,
+                                                    },
+                                                ));
+                                                std::thread::sleep(std::time::Duration::from_millis(250));
+                                                let _ = p.send_event(UserEvent::LaunchInstaller(dest));
+                                            }
+                                            Err(e) if e == "__CANCELLED__" => {
+                                                let _ = p.send_event(UserEvent::UpdateProgress(
+                                                    UpdateProgressPayload {
+                                                        status: "cancelled".to_string(),
+                                                        version: ver,
+                                                        downloaded_bytes: 0,
+                                                        total_bytes: 0,
+                                                        percent: 0.0,
+                                                        error: None,
+                                                    },
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                let _ = p.send_event(UserEvent::UpdateProgress(
+                                                    UpdateProgressPayload {
+                                                        status: "error".to_string(),
+                                                        version: ver,
+                                                        downloaded_bytes: 0,
+                                                        total_bytes: 0,
+                                                        percent: 0.0,
+                                                        error: Some(e),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            "cancel_update" => {
+                                update_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                                ctrl.log("Update download cancelled by user.");
+                                let _ = webview.evaluate_script(&ctrl.state_script());
                             }
                             "open_url" => {
                                 if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
@@ -1904,7 +2222,7 @@ fn main() {
                                         let t0 = std::time::Instant::now();
                                         let res = S3Client::new(cfg)
                                             .and_then(|c| c.list_buckets())
-                                            .map(|b| format!("Connected ({} ms) Ã¢â‚¬â€ {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
+                                            .map(|b| format!("Connected ({} ms) â€” {} bucket(s) found", t0.elapsed().as_millis(), b.len()));
                                         let _ = p.send_event(UserEvent::AccountTested(res));
                                     });
                                 }
@@ -1949,4 +2267,169 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn test_parse_github_release_selects_rust_exe_and_size() {
+        let sample = r#"{
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/vps3drive/vps3drive/releases/tag/v1.2.0",
+            "assets": [
+                {
+                    "name": "VPS3Drive-Rust-v1.2.0-win-x64-portable.zip",
+                    "size": 3534814,
+                    "browser_download_url": "https://example.com/VPS3Drive-Rust-v1.2.0-win-x64-portable.zip"
+                },
+                {
+                    "name": "VPS3Drive-Rust-Setup-v1.2.0.exe",
+                    "size": 5148465,
+                    "browser_download_url": "https://example.com/VPS3Drive-Rust-Setup-v1.2.0.exe"
+                }
+            ]
+        }"#;
+
+        let info = parse_github_release_json(sample, "1.1.1").expect("parse ok");
+        assert!(info.update_available);
+        assert_eq!(info.current_version, "1.1.1");
+        assert_eq!(info.latest_version, "v1.2.0");
+        assert_eq!(
+            info.download_url,
+            "https://example.com/VPS3Drive-Rust-Setup-v1.2.0.exe"
+        );
+        assert_eq!(info.asset_size_bytes, 5_148_465);
+
+        let up_to_date = parse_github_release_json(sample, "1.2.0").expect("parse ok");
+        assert!(!up_to_date.update_available);
+    }
+
+    #[test]
+    fn test_download_file_with_progress_streams_chunks_and_reports_mb_percent() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let total_size: usize = 3 * 1024 * 1024 + 250_000; // ~3.24 MB
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+
+            let chunk = vec![0x5Au8; 131_072];
+            let mut sent = 0usize;
+            while sent < total_size {
+                let n = (total_size - sent).min(chunk.len());
+                stream.write_all(&chunk[..n]).unwrap();
+                sent += n;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            stream.flush().unwrap();
+        });
+
+        let dest = std::env::temp_dir().join(format!(
+            "vps3drive_test_dl_{}.exe",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dest);
+        let cancel = AtomicBool::new(false);
+        let mut events: Vec<(u64, u64, f64)> = Vec::new();
+
+        let bytes = download_file_with_progress(
+            &format!("http://127.0.0.1:{port}/Setup.exe"),
+            &dest,
+            0,
+            &cancel,
+            |dl, tot, pct| {
+                events.push((dl, tot, pct));
+            },
+        )
+        .expect("download should succeed");
+
+        server.join().unwrap();
+
+        assert_eq!(bytes, total_size as u64);
+        assert!(dest.exists(), "final .exe should exist");
+        assert!(
+            !dest.with_extension("exe.part").exists(),
+            ".part file should be cleaned/renamed"
+        );
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), total_size as u64);
+
+        assert!(
+            events.len() >= 3,
+            "expected initial, intermediate, and 100% progress callbacks, got {}",
+            events.len()
+        );
+        assert_eq!(events.first().unwrap(), &(0, total_size as u64, 0.0));
+        assert_eq!(
+            events.last().unwrap(),
+            &(total_size as u64, total_size as u64, 100.0)
+        );
+        for w in events.windows(2) {
+            assert!(w[1].0 >= w[0].0, "downloaded bytes must be monotonic");
+            assert!(w[1].2 >= w[0].2, "percentage must be monotonic");
+        }
+
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn test_download_cancel_cleans_up_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let total_size: usize = 4 * 1024 * 1024;
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let chunk = vec![0xAAu8; 65_536];
+                for _ in 0..32 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!(
+            "vps3drive_test_cancel_{}.exe",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dest);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = Arc::clone(&cancel);
+
+        let res = download_file_with_progress(
+            &format!("http://127.0.0.1:{port}/Setup.exe"),
+            &dest,
+            0,
+            &cancel,
+            move |dl, _, _| {
+                if dl >= 131_072 {
+                    cancel_cb.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+
+        let _ = server.join();
+        assert_eq!(res.unwrap_err(), "__CANCELLED__");
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("exe.part").exists());
+    }
 }
