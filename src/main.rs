@@ -964,6 +964,27 @@ fn log_debug(msg: &str) {
     }
 }
 
+fn show_webview2_missing_dialog(err: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONERROR, MB_YESNO};
+
+    let msg = HSTRING::from(format!(
+        "VPS3Drive requires Microsoft Edge WebView2 Runtime, which is missing or failed to initialize.\n\nDetails: {err}\n\nWould you like to download Microsoft Edge WebView2 Runtime now?"
+    ));
+    let title = HSTRING::from("VPS3Drive - WebView2 Runtime Required");
+    let res = unsafe { MessageBoxW(None, &msg, &title, MB_YESNO | MB_ICONERROR) };
+    if res == IDYES {
+        let _ = Command::new("cmd")
+            .args([
+                "/c",
+                "start",
+                "",
+                "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+            ])
+            .spawn();
+    }
+}
+
 fn state_path() -> PathBuf {
     app_data_dir().join("state.json")
 }
@@ -1111,7 +1132,7 @@ fn main() {
     let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
     let mut wb = WindowBuilder::new()
         .with_title("VPS3Drive")
-        .with_visible(!start_minimized)
+        .with_visible(false)
         .with_inner_size(tao::dpi::LogicalSize::new(1020.0, 680.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(780.0, 520.0));
     if let Some(icon) = create_window_icon() {
@@ -1125,7 +1146,7 @@ fn main() {
     let mut web_context = WebContext::new(Some(webview_dir));
 
     let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::with_web_context(&mut web_context)
+    let webview = match WebViewBuilder::with_web_context(&mut web_context)
         .with_custom_protocol("app".into(), |_id, req| {
             if req.uri().path() == "/logo.png" {
                 Response::builder()
@@ -1145,18 +1166,25 @@ fn main() {
             let body = req.body().to_string();
             let cmd_name = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
-                .and_then(|v| {
-                    v.get("type")
-                        .or_else(|| v.get("cmd"))
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
+                .and_then(|v| v.get("type").or_else(|| v.get("cmd")).and_then(|c| c.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "unknown".to_string());
             log_debug(&format!("IPC recv: {cmd_name}"));
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(body));
         })
         .build(&window)
-        .expect("Failed to create WebView2");
+    {
+        Ok(wv) => {
+            if !start_minimized {
+                window.set_visible(true);
+            }
+            wv
+        }
+        Err(err) => {
+            log_debug(&format!("Failed to create WebView2: {err}"));
+            show_webview2_missing_dialog(&err.to_string());
+            return;
+        }
+    };
     log_debug("WebView2 created");
 
     let menu = Menu::new();
