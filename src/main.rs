@@ -560,6 +560,7 @@ impl AppController {
                 .unicode_on_disk(true)
                 .persistent_acls(false)
                 .supports_posix_unlink_rename(true)
+                .flush_and_purge_on_cleanup(true)
                 .read_only_volume(drive.read_only);
 
             let mut host = match FileSystemHost::new(params, SharedFs(fs_ref)) {

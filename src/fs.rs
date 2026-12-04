@@ -478,6 +478,28 @@ impl S3FileSystem {
         info.change_time = meta.last_modified;
     }
 
+    fn effective_part_size(&self, expected_size: u64) -> usize {
+        let base = (self.multipart_part_size as u64).max(5 * 1024 * 1024);
+        let min_for_limit = ((expected_size.saturating_add(9_499)) / 9_500 + 1_048_575) & !1_048_575;
+        base.max(min_for_limit) as usize
+    }
+
+    fn download_existing_to_temp_file(&self, key: &str, size: u64) -> Result<(File, PathBuf), String> {
+        let (mut file, path) = Self::open_temp_file(None).map_err(|e| e.to_string())?;
+        let mut offset = 0u64;
+        while offset < size {
+            let len = (size - offset).min(CACHE_CHUNK_SIZE) as usize;
+            let chunk = self.client.get_object_range(&self.bucket, key, offset, len)?;
+            if chunk.is_empty() {
+                break;
+            }
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            offset += chunk.len() as u64;
+        }
+        file.flush().map_err(|e| e.to_string())?;
+        Ok((file, path))
+    }
+
     fn open_temp_file(initial: Option<&[u8]>) -> std::io::Result<(File, PathBuf)> {
         let id = now_filetime();
         let path = std::env::temp_dir().join(format!("vps3drive-rust-{id}-{}.tmp", std::process::id()));
@@ -579,6 +601,8 @@ impl S3FileSystem {
         }
 
         let mut queued = false;
+        let expected_size = state.size;
+        let part_sz = self.effective_part_size(expected_size);
 
         match &mut state.backend {
             WriteBackend::None => {}
@@ -586,8 +610,56 @@ impl S3FileSystem {
                 buf,
                 upload_id,
                 parts,
-                ..
+                written_total,
             } => {
+                // If file size was pre-allocated larger than written bytes (sparse/zero-filled), stream zeros without O(size) RAM.
+                if expected_size > *written_total {
+                    let mut remaining = expected_size - *written_total;
+                    if upload_id.is_none() && expected_size <= part_sz as u64 {
+                        buf.resize(expected_size as usize, 0);
+                        *written_total = expected_size;
+                    } else {
+                        let zero_block = [0u8; 65_536];
+                        while remaining > 0 {
+                            let step = (remaining as usize).min(zero_block.len());
+                            buf.extend_from_slice(&zero_block[..step]);
+                            *written_total += step as u64;
+                            remaining -= step as u64;
+                            while buf.len() >= part_sz {
+                                let uid = match upload_id {
+                                    Some(id) => id.clone(),
+                                    None => {
+                                        let id = self
+                                            .client
+                                            .create_multipart_upload(&self.bucket, key)
+                                            .inspect_err(|e| {
+                                                crate::log_debug(&format!(
+                                                    "ERROR: CreateMultipartUpload failed for {}/{key}: {e}",
+                                                    self.bucket
+                                                ));
+                                            })?;
+                                        *upload_id = Some(id.clone());
+                                        id
+                                    }
+                                };
+                                let chunk: Vec<u8> = buf.drain(..part_sz).collect();
+                                let pn = parts.len() + 1;
+                                match self.client.upload_part(&self.bucket, key, &uid, pn, &chunk) {
+                                    Ok(etag) => parts.push((pn, etag)),
+                                    Err(e) => {
+                                        let _ = self.client.abort_multipart_upload(&self.bucket, key, &uid);
+                                        crate::log_debug(&format!(
+                                            "ERROR: Multipart upload_part failed for {}/{key}: {e}",
+                                            self.bucket
+                                        ));
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Some(uid) = upload_id.take() {
                     if !buf.is_empty() {
                         let pn = parts.len() + 1;
@@ -636,7 +708,7 @@ impl S3FileSystem {
                             key: key.to_string(),
                             staging_path,
                             size,
-                            part_size: self.multipart_part_size,
+                            part_size: part_sz,
                             concurrency: self.upload_concurrency,
                             on_complete: Some(self.make_wb_completion_hook(key)),
                         });
@@ -661,7 +733,13 @@ impl S3FileSystem {
                 if !force_sync {
                     if let Some(ref queue) = self.write_back_queue {
                         let staging_path = Self::next_staging_path(key);
-                        std::fs::copy(&*path, &staging_path).map_err(|e| e.to_string())?;
+                        let src_path = path.clone();
+                        // Close the TempFile handle before renaming so Windows doesn't hold a lock.
+                        state.backend = WriteBackend::None;
+                        if std::fs::rename(&src_path, &staging_path).is_err() {
+                            std::fs::copy(&src_path, &staging_path).map_err(|e| e.to_string())?;
+                            let _ = std::fs::remove_file(&src_path);
+                        }
                         let tid = queue.tracker().start_transfer(
                             &self.bucket,
                             key,
@@ -677,7 +755,7 @@ impl S3FileSystem {
                             key: key.to_string(),
                             staging_path,
                             size: state.size,
-                            part_size: self.multipart_part_size,
+                            part_size: part_sz,
                             concurrency: self.upload_concurrency,
                             on_complete: Some(self.make_wb_completion_hook(key)),
                         });
@@ -688,7 +766,7 @@ impl S3FileSystem {
                         key,
                         path,
                         state.size,
-                        self.multipart_part_size,
+                        part_sz,
                         self.upload_concurrency,
                         |_| {},
                     ) {
@@ -704,7 +782,7 @@ impl S3FileSystem {
                     key,
                     path,
                     state.size,
-                    self.multipart_part_size,
+                    part_sz,
                     self.upload_concurrency,
                     |_| {},
                 ) {
@@ -1108,22 +1186,20 @@ impl FileSystemContext for S3FileSystem {
         let current_size = state.size;
 
         if matches!(state.backend, WriteBackend::None) {
-            let existing = if current_size > 0 {
-                self.client
-                    .get_object(&self.bucket, &ctx_key)
-                    .map_err(|_| STATUS_ACCESS_DENIED)?
-            } else {
-                Vec::new()
-            };
-            if existing.is_empty() && offset == 0 {
+            if current_size == 0 && offset == 0 {
                 state.backend = WriteBackend::Streaming {
                     buf: Vec::new(),
                     upload_id: None,
                     parts: Vec::new(),
                     written_total: 0,
                 };
+            } else if current_size > 0 {
+                let (file, path) = self
+                    .download_existing_to_temp_file(&ctx_key, current_size)
+                    .map_err(|_| STATUS_ACCESS_DENIED)?;
+                state.backend = WriteBackend::TempFile { file, path };
             } else {
-                let (file, path) = Self::open_temp_file(Some(&existing)).map_err(|_| STATUS_ACCESS_DENIED)?;
+                let (file, path) = Self::open_temp_file(None).map_err(|_| STATUS_ACCESS_DENIED)?;
                 state.backend = WriteBackend::TempFile { file, path };
             }
         }
@@ -1152,11 +1228,14 @@ impl FileSystemContext for S3FileSystem {
                 std::mem::replace(&mut state.backend, WriteBackend::None)
             {
                 let (file, path) = Self::open_temp_file(Some(&buf)).map_err(|_| STATUS_ACCESS_DENIED)?;
+                let target_len = current_size.max(target_offset + write_len as u64);
+                file.set_len(target_len).map_err(|_| STATUS_ACCESS_DENIED)?;
                 state.backend = WriteBackend::TempFile { file, path };
             }
         }
 
         let mut updated_size: Option<u64> = None;
+        let part_sz = self.effective_part_size(current_size.max(target_offset + write_len as u64));
         match &mut state.backend {
             WriteBackend::Streaming {
                 buf,
@@ -1166,9 +1245,11 @@ impl FileSystemContext for S3FileSystem {
             } => {
                 buf.extend_from_slice(&buffer[..write_len]);
                 *written_total += write_len as u64;
-                updated_size = Some(*written_total);
+                if *written_total > current_size {
+                    updated_size = Some(*written_total);
+                }
 
-                while buf.len() >= self.multipart_part_size {
+                while buf.len() >= part_sz {
                     let uid = match upload_id {
                         Some(id) => id.clone(),
                         None => {
@@ -1180,13 +1261,16 @@ impl FileSystemContext for S3FileSystem {
                             id
                         }
                     };
-                    let chunk: Vec<u8> = buf.drain(..self.multipart_part_size).collect();
+                    let chunk: Vec<u8> = buf.drain(..part_sz).collect();
                     let pn = parts.len() + 1;
                     let etag = self
                         .client
                         .upload_part(&self.bucket, &ctx_key, &uid, pn, &chunk)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
                     parts.push((pn, etag));
+                }
+                if buf.capacity() > part_sz * 3 {
+                    buf.shrink_to(part_sz * 2);
                 }
             }
             WriteBackend::TempFile { file, .. } => {
@@ -1233,31 +1317,71 @@ impl FileSystemContext for S3FileSystem {
         let ctx_key = context.key_str();
         let mut state = context.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
         if !set_allocation_size {
-            if matches!(state.backend, WriteBackend::None) {
-                let existing = if state.size > 0 {
-                    self.client
-                        .get_object(&self.bucket, &ctx_key)
-                        .map_err(|_| STATUS_ACCESS_DENIED)?
-                } else {
-                    Vec::new()
-                };
-                let (file, path) = Self::open_temp_file(Some(&existing)).map_err(|_| STATUS_ACCESS_DENIED)?;
-                state.backend = WriteBackend::TempFile { file, path };
-            }
-            match &mut state.backend {
-                WriteBackend::Streaming {
-                    buf,
-                    upload_id: None,
-                    written_total,
+            if new_size == 0 {
+                if let WriteBackend::Streaming {
+                    upload_id: Some(uid),
                     ..
-                } => {
-                    buf.resize(new_size as usize, 0);
-                    *written_total = new_size;
+                } = &mut state.backend
+                {
+                    let _ = self.client.abort_multipart_upload(&self.bucket, &ctx_key, uid);
                 }
-                WriteBackend::TempFile { file, .. } => {
-                    file.set_len(new_size).map_err(|_| STATUS_ACCESS_DENIED)?;
+                state.backend = WriteBackend::Streaming {
+                    buf: Vec::new(),
+                    upload_id: None,
+                    parts: Vec::new(),
+                    written_total: 0,
+                };
+            } else {
+                if matches!(state.backend, WriteBackend::None) {
+                    if state.size > 0 {
+                        let (file, path) = self
+                            .download_existing_to_temp_file(&ctx_key, state.size)
+                            .map_err(|_| STATUS_ACCESS_DENIED)?;
+                        state.backend = WriteBackend::TempFile { file, path };
+                    } else {
+                        let (file, path) =
+                            Self::open_temp_file(None).map_err(|_| STATUS_ACCESS_DENIED)?;
+                        state.backend = WriteBackend::TempFile { file, path };
+                    }
                 }
-                _ => {}
+                let spill_to_temp = match &mut state.backend {
+                    WriteBackend::Streaming {
+                        buf,
+                        upload_id: None,
+                        written_total,
+                        ..
+                    } => {
+                        if *written_total == 0 && buf.is_empty() {
+                            // CopyFileExW pre-allocates full target size before writing offset 0:
+                            // keep RAM buffer empty so sequential writes stream in bounded parts.
+                            false
+                        } else if new_size <= *written_total {
+                            buf.truncate(new_size as usize);
+                            if buf.capacity() > self.multipart_part_size * 3 {
+                                buf.shrink_to(self.multipart_part_size * 2);
+                            }
+                            *written_total = new_size;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    WriteBackend::TempFile { file, .. } => {
+                        file.set_len(new_size).map_err(|_| STATUS_ACCESS_DENIED)?;
+                        false
+                    }
+                    _ => false,
+                };
+                if spill_to_temp {
+                    if let WriteBackend::Streaming { buf, .. } =
+                        std::mem::replace(&mut state.backend, WriteBackend::None)
+                    {
+                        let (file, path) =
+                            Self::open_temp_file(Some(&buf)).map_err(|_| STATUS_ACCESS_DENIED)?;
+                        file.set_len(new_size).map_err(|_| STATUS_ACCESS_DENIED)?;
+                        state.backend = WriteBackend::TempFile { file, path };
+                    }
+                }
             }
             state.size = new_size;
             state.last_modified = now_filetime();
@@ -1500,13 +1624,22 @@ impl FileSystemContext for S3FileSystem {
                             .map_err(|_| STATUS_ACCESS_DENIED)?;
                     } else {
                         if self.client.copy_object(&self.bucket, &obj.key, &dst).is_err() {
-                            let data = self
-                                .client
-                                .get_object(&self.bucket, &obj.key)
+                            let part_sz = self.effective_part_size(obj.size);
+                            let (_f, tmp_path) = self
+                                .download_existing_to_temp_file(&obj.key, obj.size)
                                 .map_err(|_| STATUS_ACCESS_DENIED)?;
-                            self.client
-                                .put_object(&self.bucket, &dst, &data)
-                                .map_err(|_| STATUS_ACCESS_DENIED)?;
+                            let res = upload_file_concurrent(
+                                &self.client,
+                                &self.bucket,
+                                &dst,
+                                &tmp_path,
+                                obj.size,
+                                part_sz,
+                                self.upload_concurrency,
+                                |_| {},
+                            );
+                            let _ = std::fs::remove_file(&tmp_path);
+                            res.map_err(|_| STATUS_ACCESS_DENIED)?;
                         }
                         self.client
                             .delete_object(&self.bucket, &obj.key)
@@ -1528,13 +1661,28 @@ impl FileSystemContext for S3FileSystem {
                 }
             }
             if self.client.copy_object(&self.bucket, &old_key, &new_key).is_err() {
-                let data = self
-                    .client
-                    .get_object(&self.bucket, &old_key)
+                let sz = self
+                    .get_meta(&old_key)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.size)
+                    .unwrap_or(0);
+                let part_sz = self.effective_part_size(sz);
+                let (_f, tmp_path) = self
+                    .download_existing_to_temp_file(&old_key, sz)
                     .map_err(|_| STATUS_ACCESS_DENIED)?;
-                self.client
-                    .put_object(&self.bucket, &new_key, &data)
-                    .map_err(|_| STATUS_ACCESS_DENIED)?;
+                let res = upload_file_concurrent(
+                    &self.client,
+                    &self.bucket,
+                    &new_key,
+                    &tmp_path,
+                    sz,
+                    part_sz,
+                    self.upload_concurrency,
+                    |_| {},
+                );
+                let _ = std::fs::remove_file(&tmp_path);
+                res.map_err(|_| STATUS_ACCESS_DENIED)?;
             }
             self.client
                 .delete_object(&self.bucket, &old_key)
@@ -2410,6 +2558,265 @@ mod tests {
         // Clean up test artifacts
         let _ = std::fs::remove_file(&preserved_path);
         let _ = std::fs::remove_file(preserved_path.with_extension("meta.json"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_large_20gb_preallocated_set_file_size_allocates_zero_ram() {
+        let (endpoint, _store) = spawn_mock_ceph_s3(false);
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint,
+                region: "hn".to_string(),
+                access_key: "test".to_string(),
+                secret_key: "secret".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+        let cache_dir =
+            std::env::temp_dir().join(format!("vps3drive-test-20gb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let disk_cache = Arc::new(DiskCache::new(cache_dir.clone(), 1024, false));
+        let fs = S3FileSystem::new(
+            client,
+            "testbucket".to_string(),
+            String::new(),
+            "Test".to_string(),
+            false,
+            10,
+            8,
+            4,
+            0,
+            false,
+            ".Trash".to_string(),
+            disk_cache,
+            None,
+        );
+
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+        let mut fi = unsafe { std::mem::zeroed::<FileInfo>() };
+        let name = U16CString::from_str("\\big20g.bin").unwrap();
+        let ctx = fs
+            .create(&name, 0, 0, 0, None, 0, None, false, &mut oi)
+            .expect("create big20g.bin");
+
+        let twenty_gb: u64 = 20 * 1024 * 1024 * 1024;
+        fs.set_file_size(&ctx, twenty_gb, false, &mut fi)
+            .expect("set_file_size(20GB) must succeed without OOM");
+        assert_eq!(fi.file_size, twenty_gb);
+
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.size, twenty_gb);
+            match &st.backend {
+                WriteBackend::Streaming {
+                    buf, written_total, ..
+                } => {
+                    assert_eq!(
+                        buf.capacity(),
+                        0,
+                        "Pre-allocating 20 GB must allocate 0 bytes in Streaming RAM buffer!"
+                    );
+                    assert_eq!(*written_total, 0);
+                }
+                _ => panic!("Expected Streaming backend after create + pre-allocate"),
+            }
+        }
+
+        // Prevent close() from streaming 20 GB of zeros in unit test by marking delete_on_close.
+        fs.set_delete(&ctx, &name, true).ok();
+        fs.close(ctx);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_preallocated_multipart_streaming_upload_bounded_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", addr.port());
+
+        let assembled: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let uploads: Arc<Mutex<BTreeMap<String, (String, BTreeMap<usize, Vec<u8>>)>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let assembled_ref = Arc::clone(&assembled);
+        let uploads_ref = Arc::clone(&uploads);
+
+        std::thread::spawn(move || {
+            let mut next_uid = 1u64;
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0].to_string();
+                let raw_target = parts[1].to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((hk, hv)) = line.split_once(':') {
+                        if hk.eq_ignore_ascii_case("content-length") {
+                            content_len = hv.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (path_part, query_part) = raw_target
+                    .split_once('?')
+                    .unwrap_or((raw_target.as_str(), ""));
+                let key = path_part
+                    .strip_prefix("/testbucket/")
+                    .unwrap_or("")
+                    .to_string();
+                let mut qmap: HashMap<String, String> = HashMap::new();
+                for pair in query_part.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    qmap.insert(k.to_string(), v.to_string());
+                }
+
+                if method == "GET" && qmap.get("list-type").map(|s| s.as_str()) == Some("2") {
+                    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && qmap.contains_key("uploads") {
+                    next_uid += 1;
+                    let uid = format!("uid-{next_uid}");
+                    uploads_ref
+                        .lock()
+                        .unwrap()
+                        .insert(uid.clone(), (key, BTreeMap::new()));
+                    let xml = format!(
+                        "<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "PUT" && qmap.contains_key("uploadId") && qmap.contains_key("partNumber") {
+                    let uid = qmap.get("uploadId").unwrap().clone();
+                    let pn: usize = qmap.get("partNumber").unwrap().parse().unwrap_or(1);
+                    if let Some((_, pmap)) = uploads_ref.lock().unwrap().get_mut(&uid) {
+                        pmap.insert(pn, body);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"etag-{pn}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && qmap.contains_key("uploadId") {
+                    let uid = qmap.get("uploadId").unwrap().clone();
+                    if let Some((obj_key, pmap)) = uploads_ref.lock().unwrap().remove(&uid) {
+                        let mut full = Vec::new();
+                        for (_, part_bytes) in pmap {
+                            full.extend_from_slice(&part_bytes);
+                        }
+                        assembled_ref.lock().unwrap().insert(obj_key, full);
+                    }
+                    let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint,
+                region: "hn".to_string(),
+                access_key: "test".to_string(),
+                secret_key: "secret".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+        let cache_dir =
+            std::env::temp_dir().join(format!("vps3drive-test-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let disk_cache = Arc::new(DiskCache::new(cache_dir.clone(), 1024, false));
+        // part_size_mb = 5 MB, total file = 13 MB (3 multipart parts)
+        let fs = S3FileSystem::new(
+            client,
+            "testbucket".to_string(),
+            String::new(),
+            "Test".to_string(),
+            false,
+            10,
+            5,
+            2,
+            0,
+            false,
+            ".Trash".to_string(),
+            disk_cache,
+            None,
+        );
+
+        let total_size: u64 = 13 * 1024 * 1024;
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+        let mut fi = unsafe { std::mem::zeroed::<FileInfo>() };
+        let name = U16CString::from_str("\\stream13m.bin").unwrap();
+        let ctx = fs
+            .create(&name, 0, 0, 0, None, 0, None, false, &mut oi)
+            .expect("create stream13m.bin");
+
+        // Pre-allocate 13 MB just like CopyFileExW does before writing offset 0
+        fs.set_file_size(&ctx, total_size, false, &mut fi).unwrap();
+
+        let mut max_buf_cap = 0usize;
+        let mut expected = Vec::with_capacity(total_size as usize);
+        for chunk_idx in 0..13u8 {
+            let chunk = vec![chunk_idx.wrapping_add(1); 1024 * 1024];
+            expected.extend_from_slice(&chunk);
+            let offset = chunk_idx as u64 * 1024 * 1024;
+            let written = fs.write(&ctx, &chunk, offset, false, false, &mut fi).unwrap();
+            assert_eq!(written, 1024 * 1024);
+            let st = ctx.state.lock().unwrap();
+            if let WriteBackend::Streaming { buf, .. } = &st.backend {
+                max_buf_cap = max_buf_cap.max(buf.capacity());
+            } else {
+                panic!("Expected Streaming backend throughout sequential writes");
+            }
+        }
+
+        assert!(
+            max_buf_cap <= 10 * 1024 * 1024,
+            "Streaming buffer capacity ({max_buf_cap} bytes) must stay bounded near part_size (5 MB), never growing to file size!"
+        );
+
+        fs.cleanup(&ctx, None, 0);
+        fs.close(ctx);
+
+        let stored = assembled.lock().unwrap().get("stream13m.bin").cloned();
+        assert_eq!(stored.as_deref(), Some(expected.as_slice()));
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

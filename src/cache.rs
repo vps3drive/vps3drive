@@ -524,7 +524,8 @@ where
     }
 
     let uid = client.create_multipart_upload(bucket, key)?;
-    let part_sz = part_size.max(5 * 1024 * 1024) as u64;
+    let min_part_for_limit = ((size + 9_499) / 9_500 + 1_048_575) & !1_048_575;
+    let part_sz = (part_size as u64).max(5 * 1024 * 1024).max(min_part_for_limit);
     let total_parts = ((size + part_sz - 1) / part_sz) as usize;
     let workers = concurrency.clamp(1, 8).min(total_parts);
 
