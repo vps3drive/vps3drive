@@ -2819,4 +2819,142 @@ mod tests {
         assert_eq!(stored.as_deref(), Some(expected.as_slice()));
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
+
+    #[test]
+    fn test_complete_multipart_upload_200_internal_error_is_detected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", addr.port());
+
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0].to_string();
+                let raw_target = parts[1].to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((hk, hv)) = line.split_once(':') {
+                        if hk.eq_ignore_ascii_case("content-length") {
+                            content_len = hv.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (_, query_part) = raw_target
+                    .split_once('?')
+                    .unwrap_or((raw_target.as_str(), ""));
+                let mut qmap: HashMap<String, String> = HashMap::new();
+                for pair in query_part.split('&').filter(|s| !s.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    qmap.insert(k.to_string(), v.to_string());
+                }
+
+                if method == "GET" && qmap.get("list-type").map(|s| s.as_str()) == Some("2") {
+                    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "POST" && qmap.contains_key("uploads") {
+                    let xml = "<InitiateMultipartUploadResult><UploadId>uid-err</UploadId></InitiateMultipartUploadResult>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "PUT" && qmap.contains_key("uploadId") && qmap.contains_key("partNumber") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"etag-1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if method == "POST" && qmap.contains_key("uploadId") {
+                    // Simulate S3 returning HTTP 200 OK with XML <Error><Code>InternalError</Code>
+                    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "DELETE" {
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint,
+                region: "hn".to_string(),
+                access_key: "test".to_string(),
+                secret_key: "secret".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+        let cache_dir =
+            std::env::temp_dir().join(format!("vps3drive-test-200err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let disk_cache = Arc::new(DiskCache::new(cache_dir.clone(), 1024, false));
+        let fs = S3FileSystem::new(
+            client,
+            "testbucket".to_string(),
+            String::new(),
+            "Test".to_string(),
+            false,
+            10,
+            5,
+            2,
+            0,
+            false,
+            ".Trash".to_string(),
+            disk_cache,
+            None,
+        );
+
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+        let mut fi = unsafe { std::mem::zeroed::<FileInfo>() };
+        let name = U16CString::from_str("\\fail200.bin").unwrap();
+        let ctx = fs.create(&name, 0, 0, 0, None, 0, None, false, &mut oi).unwrap();
+
+        let chunk = vec![0xABu8; 6 * 1024 * 1024];
+        fs.write(&ctx, &chunk, 0, false, false, &mut fi).unwrap();
+
+        let flush_res = fs.flush(Some(&ctx), &mut fi);
+        assert!(
+            flush_res.is_err(),
+            "CompleteMultipartUpload returning HTTP 200 <Error>InternalError</Error> MUST fail flush()!"
+        );
+        assert!(
+            fs.get_meta("fail200.bin").unwrap().is_none(),
+            "Failed 200 InternalError upload must NOT appear in meta_cache!"
+        );
+
+        fs.cleanup(&ctx, None, 0);
+        fs.close(ctx);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

@@ -248,7 +248,9 @@ impl S3Client {
     pub fn copy_object(&self, bucket: &str, src_key: &str, dst_key: &str) -> Result<(), String> {
         let copy_src = format!("/{}/{}", bucket, uri_encode_path(src_key));
         let extra = [("x-amz-copy-source", copy_src.as_str())];
-        self.signed_request(Method::PUT, bucket, dst_key, &[], &extra, Some(&[]))?;
+        let resp = self.signed_request(Method::PUT, bucket, dst_key, &[], &extra, Some(&[]))?;
+        let body = resp.text().map_err(|e| format!("Read CopyObject body: {e}"))?;
+        check_xml_error_response(&body, "CopyObject", dst_key)?;
         Ok(())
     }
 
@@ -390,6 +392,7 @@ impl S3Client {
     pub fn create_multipart_upload(&self, bucket: &str, key: &str) -> Result<String, String> {
         let resp = self.signed_request(Method::POST, bucket, key, &[("uploads", "")], &[], Some(&[]))?;
         let body = resp.text().map_err(|e| format!("Read uploadId body: {e}"))?;
+        check_xml_error_response(&body, "CreateMultipartUpload", key)?;
         parse_upload_id(&body)
     }
 
@@ -433,7 +436,7 @@ impl S3Client {
             ));
         }
         xml.push_str("</CompleteMultipartUpload>");
-        self.signed_request(
+        let resp = self.signed_request(
             Method::POST,
             bucket,
             key,
@@ -441,6 +444,10 @@ impl S3Client {
             &[],
             Some(xml.as_bytes()),
         )?;
+        let body = resp
+            .text()
+            .map_err(|e| format!("Read CompleteMultipartUpload body: {e}"))?;
+        check_xml_error_response(&body, "CompleteMultipartUpload", key)?;
         Ok(())
     }
 
@@ -816,6 +823,62 @@ fn parse_rfc2822_to_filetime(s: &str) -> u64 {
     chrono::DateTime::parse_from_rfc2822(s)
         .map(|dt| unix_secs_to_filetime(dt.timestamp()))
         .unwrap_or_else(|_| now_filetime())
+}
+
+fn check_xml_error_response(xml: &str, op: &str, key: &str) -> Result<(), String> {
+    let trimmed = xml.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut reader = Reader::from_str(trimmed);
+    let mut buf = Vec::new();
+    let mut in_error = false;
+    let mut current_tag = String::new();
+    let mut code = String::new();
+    let mut message = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if name == "Error" {
+                    in_error = true;
+                }
+                current_tag = name;
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if name == "Error" {
+                    break;
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Text(e)) if in_error => {
+                let text = e.unescape().unwrap_or_default();
+                let val = text.trim();
+                match current_tag.as_str() {
+                    "Code" => code.push_str(val),
+                    "Message" => message.push_str(val),
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if in_error {
+        let code_str = if code.is_empty() { "UnknownError" } else { code.as_str() };
+        if message.is_empty() {
+            return Err(format!("S3 {op} {key} failed with 200 XML error ({code_str})"));
+        }
+        return Err(format!(
+            "S3 {op} {key} failed with 200 XML error ({code_str}): {message}"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_upload_id(xml: &str) -> Result<String, String> {
