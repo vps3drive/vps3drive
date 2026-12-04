@@ -962,14 +962,14 @@ fn set_startup_enabled(enable: bool, minimized: bool) {
     }
 }
 
-fn app_data_dir() -> PathBuf {
+pub(crate) fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("VPS3Drive-Rust")
 }
 
-fn log_debug(msg: &str) {
+pub(crate) fn log_debug(msg: &str) {
     use std::io::Write;
     let dir = app_data_dir();
     let _ = std::fs::create_dir_all(&dir);

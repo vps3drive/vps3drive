@@ -92,6 +92,7 @@ struct FileState {
     backend: WriteBackend,
     dirty: bool,
     delete_on_close: bool,
+    deleted_remotely: bool,
 }
 
 impl Drop for FileState {
@@ -496,6 +497,17 @@ impl S3FileSystem {
         dir
     }
 
+    fn execute_remote_delete(&self, ctx_key: &str, is_dir: bool) -> Result<(), String> {
+        if is_dir {
+            let marker = format!("{ctx_key}/");
+            self.client.delete_folder_marker(&self.bucket, &marker)
+        } else if self.soft_delete && !self.is_in_trash(ctx_key) {
+            self.move_to_trash(ctx_key)
+        } else {
+            self.client.delete_object(&self.bucket, ctx_key)
+        }
+    }
+
     fn update_caches_on_write(&self, key: &str, size: u64, last_modified: u64) {
         self.disk_cache.invalidate_key(&self.cache_scope, &self.bucket, key);
         if let Ok(mut mc) = self.meta_cache.lock() {
@@ -685,8 +697,35 @@ impl FileSystemContext for S3FileSystem {
             .map_err(|_| STATUS_OBJECT_PATH_NOT_FOUND)?
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
 
+        let req_del_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0;
+        let mut deleted_remotely = false;
+        if req_del_on_close {
+            if self.read_only {
+                return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+            }
+            if meta.is_dir {
+                let children = self
+                    .list_dir(&real_key)
+                    .map_err(|_| STATUS_ACCESS_DENIED)?;
+                if !children.is_empty() {
+                    return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
+                }
+            }
+            if let Err(err) = self.execute_remote_delete(&real_key, meta.is_dir) {
+                crate::log_debug(&format!(
+                    "ERROR: Delete-on-close failed for {}/{real_key}: {err}",
+                    self.bucket
+                ));
+                return Err(STATUS_ACCESS_DENIED.into());
+            }
+            deleted_remotely = true;
+            if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+                tombs.insert(real_key.clone(), Instant::now());
+            }
+            self.purge_path_cache(&real_key);
+        }
+
         self.fill_file_info(&meta, file_info.as_mut());
-        let del_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0 && !self.read_only;
 
         Ok(S3FileContext {
             key: Mutex::new(real_key),
@@ -697,7 +736,8 @@ impl FileSystemContext for S3FileSystem {
                 last_modified: meta.last_modified,
                 backend: WriteBackend::None,
                 dirty: false,
-                delete_on_close: del_on_close,
+                delete_on_close: req_del_on_close,
+                deleted_remotely,
             }),
         })
     }
@@ -771,6 +811,7 @@ impl FileSystemContext for S3FileSystem {
                 },
                 dirty: !is_dir,
                 delete_on_close: (create_options & FILE_DELETE_ON_CLOSE) != 0,
+                deleted_remotely: false,
             }),
         })
     }
@@ -1182,7 +1223,33 @@ impl FileSystemContext for S3FileSystem {
             }
         }
         let mut state = context.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
-        state.delete_on_close = delete_file;
+        if delete_file {
+            if !state.deleted_remotely {
+                if let WriteBackend::Streaming {
+                    upload_id: Some(uid),
+                    ..
+                } = &mut state.backend
+                {
+                    let _ = self.client.abort_multipart_upload(&self.bucket, &ctx_key, uid);
+                }
+                if let Err(err) = self.execute_remote_delete(&ctx_key, context.is_dir) {
+                    crate::log_debug(&format!(
+                        "ERROR: Delete failed for {}/{ctx_key}: {err}",
+                        self.bucket
+                    ));
+                    return Err(STATUS_ACCESS_DENIED.into());
+                }
+                state.deleted_remotely = true;
+                state.dirty = false;
+                if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+                    tombs.insert(ctx_key.clone(), Instant::now());
+                }
+                self.purge_path_cache(&ctx_key);
+            }
+            state.delete_on_close = true;
+        } else {
+            state.delete_on_close = false;
+        }
         Ok(())
     }
 
@@ -1191,6 +1258,10 @@ impl FileSystemContext for S3FileSystem {
         let ctx_key = context.key_str();
         if let Ok(mut state) = context.state.lock() {
             if state.delete_on_close || delete_flag {
+                if state.deleted_remotely {
+                    state.dirty = false;
+                    return;
+                }
                 if let WriteBackend::Streaming {
                     upload_id: Some(uid),
                     ..
@@ -1198,19 +1269,23 @@ impl FileSystemContext for S3FileSystem {
                 {
                     let _ = self.client.abort_multipart_upload(&self.bucket, &ctx_key, uid);
                 }
-                if context.is_dir {
-                    let marker = format!("{ctx_key}/");
-                    let _ = self.client.delete_folder_marker(&self.bucket, &marker);
-                } else if self.soft_delete && !self.is_in_trash(&ctx_key) {
-                    let _ = self.move_to_trash(&ctx_key);
-                } else {
-                    let _ = self.client.delete_object(&self.bucket, &ctx_key);
+                match self.execute_remote_delete(&ctx_key, context.is_dir) {
+                    Ok(()) => {
+                        state.deleted_remotely = true;
+                        state.dirty = false;
+                        if let Ok(mut tombs) = self.deleted_tombstones.lock() {
+                            tombs.insert(ctx_key.clone(), Instant::now());
+                        }
+                        self.purge_path_cache(&ctx_key);
+                    }
+                    Err(err) => {
+                        crate::log_debug(&format!(
+                            "ERROR: Cleanup delete failed for {}/{ctx_key}: {err}",
+                            self.bucket
+                        ));
+                        state.dirty = false;
+                    }
                 }
-                state.dirty = false;
-                if let Ok(mut tombs) = self.deleted_tombstones.lock() {
-                    tombs.insert(ctx_key.clone(), Instant::now());
-                }
-                self.purge_path_cache(&ctx_key);
             } else if !context.is_dir {
                 let _ = self.flush_state(&ctx_key, &mut state);
             }
