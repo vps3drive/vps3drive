@@ -930,8 +930,22 @@
     </tr>`);
     const transferRows = transfers.map(t => {
       const pct = t.bytes_total > 0 ? Math.round((t.bytes_done * 100) / t.bytes_total) : (t.status === 'done' ? 100 : 0);
-      const stCls = t.status === 'done' ? 'status-mounted' : (t.status === 'error' ? 'status-stopped' : 'status-mounting');
-      const stText = t.status === 'error' ? `Error: ${t.error || ''}` : `${t.status} (${pct}%)`;
+      if (t.status === 'error') {
+        const savedNote = t.staging_path ? ` [Saved: ${t.staging_path}]` : '';
+        const retryBtn = t.staging_path
+          ? ` <button class="btn" style="min-width:auto;padding:1px 7px;margin-left:6px;font-size:11px;" onclick="send('retry_transfer',{id:${Number(t.id)}})">Retry</button>`
+          : '';
+        return `<tr>
+          <td>${esc(t.key)}</td>
+          <td>${esc(t.kind)}</td>
+          <td>${esc(t.bucket)}</td>
+          <td>${formatBytes(t.bytes_done)} / ${formatBytes(t.bytes_total)}</td>
+          <td>${state.multipart_part_size_mb || 8} MB</td>
+          <td style="color:var(--red);font-weight:600;" title="${esc((t.error || '') + savedNote)}">Error: ${esc(t.error || '')}${retryBtn}</td>
+        </tr>`;
+      }
+      const stCls = t.status === 'done' ? 'status-mounted' : 'status-mounting';
+      const stText = `${t.status} (${pct}%)`;
       return `<tr>
         <td>${esc(t.key)}</td>
         <td>${esc(t.kind)}</td>

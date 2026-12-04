@@ -18,6 +18,7 @@ pub struct TransferItem {
     pub bytes_total: u64,
     pub status: String,
     pub error: Option<String>,
+    pub staging_path: Option<String>,
 }
 
 pub struct TransferTracker {
@@ -45,6 +46,7 @@ impl TransferTracker {
                 bytes_total: total,
                 status: status.to_string(),
                 error: None,
+                staging_path: None,
             });
             if list.len() > 50 {
                 // Keep recent 50 items, removing oldest completed/errored first.
@@ -69,15 +71,18 @@ impl TransferTracker {
         }
     }
 
-    pub fn finish(&self, id: u64, err: Option<String>) {
+    pub fn finish(&self, id: u64, err: Option<String>, preserved_staging: Option<String>) {
         if let Ok(mut list) = self.items.lock() {
             if let Some(item) = list.iter_mut().find(|x| x.id == id) {
                 if let Some(e) = err {
                     item.status = "error".to_string();
                     item.error = Some(e);
+                    item.staging_path = preserved_staging;
                 } else {
                     item.bytes_done = item.bytes_total;
                     item.status = "done".to_string();
+                    item.error = None;
+                    item.staging_path = None;
                 }
             }
         }
@@ -323,8 +328,10 @@ impl DiskCache {
     }
 }
 
+#[derive(Clone)]
 pub struct UploadJob {
     pub transfer_id: u64,
+    pub scope: String,
     pub client: Arc<S3Client>,
     pub bucket: String,
     pub key: String,
@@ -332,20 +339,27 @@ pub struct UploadJob {
     pub size: u64,
     pub part_size: usize,
     pub concurrency: usize,
+    pub on_complete: Option<Arc<dyn Fn(Result<(), String>) + Send + Sync>>,
 }
 
 pub struct WriteBackQueue {
     queue: Arc<(Mutex<VecDeque<UploadJob>>, Condvar)>,
     tracker: Arc<TransferTracker>,
+    inflight_files: Arc<Mutex<HashMap<String, PathBuf>>>,
+    failed_jobs: Arc<Mutex<HashMap<u64, UploadJob>>>,
 }
 
 impl WriteBackQueue {
     pub fn new(workers: usize, tracker: Arc<TransferTracker>) -> Self {
         let queue = Arc::new((Mutex::new(VecDeque::<UploadJob>::new()), Condvar::new()));
+        let inflight_files = Arc::new(Mutex::new(HashMap::<String, PathBuf>::new()));
+        let failed_jobs = Arc::new(Mutex::new(HashMap::<u64, UploadJob>::new()));
         let count = workers.clamp(1, 8);
         for _ in 0..count {
             let q = Arc::clone(&queue);
             let tr = Arc::clone(&tracker);
+            let inf = Arc::clone(&inflight_files);
+            let fj = Arc::clone(&failed_jobs);
             std::thread::spawn(move || loop {
                 let job = {
                     let (lock, cvar) = &*q;
@@ -362,19 +376,53 @@ impl WriteBackQueue {
                     guard.pop_front()
                 };
                 if let Some(j) = job {
-                    Self::process_job(j, &tr);
+                    Self::process_job(j, &tr, &inf, &fj);
                 }
             });
         }
-        Self { queue, tracker }
+        Self {
+            queue,
+            tracker,
+            inflight_files,
+            failed_jobs,
+        }
+    }
+
+    fn inflight_id(scope: &str, bucket: &str, key: &str) -> String {
+        format!("{scope}\0{bucket}\0{key}")
     }
 
     pub fn enqueue(&self, job: UploadJob) {
+        let id = Self::inflight_id(&job.scope, &job.bucket, &job.key);
+        if let Ok(mut inf) = self.inflight_files.lock() {
+            inf.insert(id, job.staging_path.clone());
+        }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut guard) = lock.lock() {
             guard.push_back(job);
             cvar.notify_one();
         }
+    }
+
+    pub fn get_inflight_staging_path(&self, scope: &str, bucket: &str, key: &str) -> Option<PathBuf> {
+        let id = Self::inflight_id(scope, bucket, key);
+        self.inflight_files.lock().ok()?.get(&id).cloned()
+    }
+
+    pub fn retry_failed(&self, transfer_id: u64) -> bool {
+        let maybe_job = self
+            .failed_jobs
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&transfer_id));
+        if let Some(job) = maybe_job {
+            if job.staging_path.exists() {
+                self.tracker.update_progress(job.transfer_id, 0, Some("queued"));
+                self.enqueue(job);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn pending_count(&self) -> usize {
@@ -385,7 +433,12 @@ impl WriteBackQueue {
         Arc::clone(&self.tracker)
     }
 
-    fn process_job(job: UploadJob, tracker: &TransferTracker) {
+    fn process_job(
+        job: UploadJob,
+        tracker: &TransferTracker,
+        inflight_files: &Mutex<HashMap<String, PathBuf>>,
+        failed_jobs: &Mutex<HashMap<u64, UploadJob>>,
+    ) {
         tracker.update_progress(job.transfer_id, 0, Some("active"));
         let res = upload_file_concurrent(
             &job.client,
@@ -397,10 +450,55 @@ impl WriteBackQueue {
             job.concurrency,
             |done| tracker.update_progress(job.transfer_id, done, Some("active")),
         );
-        let _ = fs::remove_file(&job.staging_path);
+
+        let inf_id = Self::inflight_id(&job.scope, &job.bucket, &job.key);
+        if let Ok(mut inf) = inflight_files.lock() {
+            if inf.get(&inf_id) == Some(&job.staging_path) {
+                inf.remove(&inf_id);
+            }
+        }
+
         match res {
-            Ok(()) => tracker.finish(job.transfer_id, None),
-            Err(e) => tracker.finish(job.transfer_id, Some(e)),
+            Ok(()) => {
+                let _ = fs::remove_file(&job.staging_path);
+                let _ = fs::remove_file(job.staging_path.with_extension("meta.json"));
+                if let Ok(mut fj) = failed_jobs.lock() {
+                    fj.remove(&job.transfer_id);
+                }
+                if let Some(ref cb) = job.on_complete {
+                    cb(Ok(()));
+                }
+                tracker.finish(job.transfer_id, None, None);
+            }
+            Err(e) => {
+                // Preserve staging file on disk so user data is NEVER lost when S3 rejects upload!
+                let meta_json = serde_json::json!({
+                    "transfer_id": job.transfer_id,
+                    "bucket": job.bucket,
+                    "key": job.key,
+                    "size": job.size,
+                    "staging_path": job.staging_path.to_string_lossy(),
+                    "error": e,
+                });
+                if let Ok(s) = serde_json::to_string_pretty(&meta_json) {
+                    let _ = fs::write(job.staging_path.with_extension("meta.json"), s);
+                }
+                crate::log_debug(&format!(
+                    "ERROR: Write-back upload failed for {}/{}: {} (staging preserved at {})",
+                    job.bucket,
+                    job.key,
+                    e,
+                    job.staging_path.display()
+                ));
+                let preserved = job.staging_path.to_string_lossy().into_owned();
+                if let Ok(mut fj) = failed_jobs.lock() {
+                    fj.insert(job.transfer_id, job.clone());
+                }
+                if let Some(ref cb) = job.on_complete {
+                    cb(Err(e.clone()));
+                }
+                tracker.finish(job.transfer_id, Some(e), Some(preserved));
+            }
         }
     }
 }

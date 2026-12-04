@@ -5,8 +5,11 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 use windows::Win32::Foundation::{
     STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_MEDIA_WRITE_PROTECTED,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
@@ -52,8 +55,8 @@ pub struct S3FileSystem {
     trash_prefix: String,
     disk_cache: Arc<DiskCache>,
     write_back_queue: Option<Arc<WriteBackQueue>>,
-    dir_cache: Mutex<HashMap<String, DirCacheEntry>>,
-    meta_cache: Mutex<HashMap<String, (Instant, Option<CachedMeta>)>>,
+    dir_cache: Arc<Mutex<HashMap<String, DirCacheEntry>>>,
+    meta_cache: Arc<Mutex<HashMap<String, (Instant, Option<CachedMeta>)>>>,
     deleted_tombstones: Mutex<HashMap<String, Instant>>,
 }
 
@@ -144,8 +147,8 @@ impl S3FileSystem {
             trash_prefix: clean_trash,
             disk_cache,
             write_back_queue,
-            dir_cache: Mutex::new(HashMap::new()),
-            meta_cache: Mutex::new(HashMap::new()),
+            dir_cache: Arc::new(Mutex::new(HashMap::new())),
+            meta_cache: Arc::new(Mutex::new(HashMap::new())),
             deleted_tombstones: Mutex::new(HashMap::new()),
         }
     }
@@ -184,7 +187,8 @@ impl S3FileSystem {
         if let Ok(mut mc) = self.meta_cache.lock() {
             mc.clear();
         }
-        self.disk_cache.invalidate_prefix(&self.cache_scope, &self.bucket, "");
+        self.disk_cache
+            .invalidate_prefix(&self.cache_scope, &self.bucket, "");
     }
 
     pub fn purge_path_cache(&self, key: &str) {
@@ -198,7 +202,8 @@ impl S3FileSystem {
             let prefix_slash = format!("{clean}/");
             dc.retain(|k, _| k != clean && k != &parent && !k.starts_with(&prefix_slash));
         }
-        self.disk_cache.invalidate_prefix(&self.cache_scope, &self.bucket, clean);
+        self.disk_cache
+            .invalidate_prefix(&self.cache_scope, &self.bucket, clean);
     }
 
     fn trash_root(&self) -> String {
@@ -488,13 +493,31 @@ impl S3FileSystem {
         Ok((file, path))
     }
 
-    fn staging_dir() -> PathBuf {
-        let base = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let dir = base.join("VPS3Drive").join("staging");
+    pub(crate) fn staging_dir() -> PathBuf {
+        let dir = crate::app_data_dir().join("staging");
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+
+    fn next_staging_path(key: &str) -> PathBuf {
+        let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let millis = chrono::Utc::now().timestamp_millis();
+        let leaf = key.rsplit('/').next().unwrap_or("file");
+        let safe_leaf: String = leaf
+            .chars()
+            .take(40)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Self::staging_dir().join(format!(
+            "wb-{millis}-{seq}-{}_{safe_leaf}.bin",
+            std::process::id()
+        ))
     }
 
     fn execute_remote_delete(&self, ctx_key: &str, is_dir: bool) -> Result<(), String> {
@@ -509,7 +532,8 @@ impl S3FileSystem {
     }
 
     fn update_caches_on_write(&self, key: &str, size: u64, last_modified: u64) {
-        self.disk_cache.invalidate_key(&self.cache_scope, &self.bucket, key);
+        self.disk_cache
+            .invalidate_key(&self.cache_scope, &self.bucket, key);
         if let Ok(mut mc) = self.meta_cache.lock() {
             mc.insert(
                 key.to_string(),
@@ -530,12 +554,30 @@ impl S3FileSystem {
         }
     }
 
-    fn flush_state(&self, key: &str, state: &mut FileState) -> Result<(), String> {
+    fn make_wb_completion_hook(&self, key: &str) -> Arc<dyn Fn(Result<(), String>) + Send + Sync> {
+        let mc = Arc::clone(&self.meta_cache);
+        let dc = Arc::clone(&self.dir_cache);
+        let key_owned = key.to_string();
+        let parent = Self::parent_dir(key);
+        Arc::new(move |res: Result<(), String>| {
+            if res.is_err() {
+                // Upload was rejected by S3: evict optimistic metadata so drive reflects S3 truth
+                if let Ok(mut m) = mc.lock() {
+                    m.remove(&key_owned);
+                }
+                if let Ok(mut d) = dc.lock() {
+                    d.remove(&parent);
+                    d.remove(&key_owned);
+                }
+            }
+        })
+    }
+
+    fn flush_state(&self, key: &str, state: &mut FileState, force_sync: bool) -> Result<(), String> {
         if !state.dirty || state.delete_on_close {
             return Ok(());
         }
 
-        let staging_id = now_filetime();
         let mut queued = false;
 
         match &mut state.backend {
@@ -553,6 +595,10 @@ impl S3FileSystem {
                             Ok(etag) => parts.push((pn, etag)),
                             Err(e) => {
                                 let _ = self.client.abort_multipart_upload(&self.bucket, key, &uid);
+                                crate::log_debug(&format!(
+                                    "ERROR: Multipart upload_part failed for {}/{key}: {e}",
+                                    self.bucket
+                                ));
                                 return Err(e);
                             }
                         }
@@ -563,62 +609,80 @@ impl S3FileSystem {
                         .complete_multipart_upload(&self.bucket, key, &uid, parts)
                     {
                         let _ = self.client.abort_multipart_upload(&self.bucket, key, &uid);
+                        crate::log_debug(&format!(
+                            "ERROR: CompleteMultipartUpload failed for {}/{key}: {e}",
+                            self.bucket
+                        ));
                         return Err(e);
                     }
                     parts.clear();
-                } else if let Some(ref queue) = self.write_back_queue {
-                    let staging_path = Self::staging_dir()
-                        .join(format!("wb-{staging_id}-{}.bin", std::process::id()));
-                    std::fs::write(&staging_path, &*buf).map_err(|e| e.to_string())?;
-                    let size = buf.len() as u64;
-                    let tid = queue.tracker().start_transfer(
-                        &self.bucket,
-                        key,
-                        "upload",
-                        size,
-                        "queued",
-                    );
-                    queue.enqueue(UploadJob {
-                        transfer_id: tid,
-                        client: Arc::clone(&self.client),
-                        bucket: self.bucket.clone(),
-                        key: key.to_string(),
-                        staging_path,
-                        size,
-                        part_size: self.multipart_part_size,
-                        concurrency: self.upload_concurrency,
-                    });
-                    queued = true;
-                } else {
-                    self.client.put_object(&self.bucket, key, buf)?;
+                } else if !force_sync {
+                    if let Some(ref queue) = self.write_back_queue {
+                        let staging_path = Self::next_staging_path(key);
+                        std::fs::write(&staging_path, &*buf).map_err(|e| e.to_string())?;
+                        let size = buf.len() as u64;
+                        let tid = queue.tracker().start_transfer(
+                            &self.bucket,
+                            key,
+                            "upload",
+                            size,
+                            "queued",
+                        );
+                        queue.enqueue(UploadJob {
+                            transfer_id: tid,
+                            scope: self.cache_scope.clone(),
+                            client: Arc::clone(&self.client),
+                            bucket: self.bucket.clone(),
+                            key: key.to_string(),
+                            staging_path,
+                            size,
+                            part_size: self.multipart_part_size,
+                            concurrency: self.upload_concurrency,
+                            on_complete: Some(self.make_wb_completion_hook(key)),
+                        });
+                        queued = true;
+                    } else if let Err(e) = self.client.put_object(&self.bucket, key, buf) {
+                        crate::log_debug(&format!(
+                            "ERROR: Synchronous PUT failed for {}/{key}: {e}",
+                            self.bucket
+                        ));
+                        return Err(e);
+                    }
+                } else if let Err(e) = self.client.put_object(&self.bucket, key, buf) {
+                    crate::log_debug(&format!(
+                        "ERROR: Flush PUT failed for {}/{key}: {e}",
+                        self.bucket
+                    ));
+                    return Err(e);
                 }
             }
             WriteBackend::TempFile { file, path } => {
                 file.flush().map_err(|e| e.to_string())?;
-                if let Some(ref queue) = self.write_back_queue {
-                    let staging_path = Self::staging_dir()
-                        .join(format!("wb-{staging_id}-{}.bin", std::process::id()));
-                    std::fs::copy(&*path, &staging_path).map_err(|e| e.to_string())?;
-                    let tid = queue.tracker().start_transfer(
-                        &self.bucket,
-                        key,
-                        "upload",
-                        state.size,
-                        "queued",
-                    );
-                    queue.enqueue(UploadJob {
-                        transfer_id: tid,
-                        client: Arc::clone(&self.client),
-                        bucket: self.bucket.clone(),
-                        key: key.to_string(),
-                        staging_path,
-                        size: state.size,
-                        part_size: self.multipart_part_size,
-                        concurrency: self.upload_concurrency,
-                    });
-                    queued = true;
-                } else {
-                    upload_file_concurrent(
+                if !force_sync {
+                    if let Some(ref queue) = self.write_back_queue {
+                        let staging_path = Self::next_staging_path(key);
+                        std::fs::copy(&*path, &staging_path).map_err(|e| e.to_string())?;
+                        let tid = queue.tracker().start_transfer(
+                            &self.bucket,
+                            key,
+                            "upload",
+                            state.size,
+                            "queued",
+                        );
+                        queue.enqueue(UploadJob {
+                            transfer_id: tid,
+                            scope: self.cache_scope.clone(),
+                            client: Arc::clone(&self.client),
+                            bucket: self.bucket.clone(),
+                            key: key.to_string(),
+                            staging_path,
+                            size: state.size,
+                            part_size: self.multipart_part_size,
+                            concurrency: self.upload_concurrency,
+                            on_complete: Some(self.make_wb_completion_hook(key)),
+                        });
+                        queued = true;
+                    } else if let Err(e) = upload_file_concurrent(
                         &self.client,
                         &self.bucket,
                         key,
@@ -627,7 +691,28 @@ impl S3FileSystem {
                         self.multipart_part_size,
                         self.upload_concurrency,
                         |_| {},
-                    )?;
+                    ) {
+                        crate::log_debug(&format!(
+                            "ERROR: Synchronous file upload failed for {}/{key}: {e}",
+                            self.bucket
+                        ));
+                        return Err(e);
+                    }
+                } else if let Err(e) = upload_file_concurrent(
+                    &self.client,
+                    &self.bucket,
+                    key,
+                    path,
+                    state.size,
+                    self.multipart_part_size,
+                    self.upload_concurrency,
+                    |_| {},
+                ) {
+                    crate::log_debug(&format!(
+                        "ERROR: Flush file upload failed for {}/{key}: {e}",
+                        self.bucket
+                    ));
+                    return Err(e);
                 }
             }
         }
@@ -636,7 +721,8 @@ impl S3FileSystem {
         if queued {
             self.update_caches_on_write(key, state.size, state.last_modified);
         } else {
-            self.disk_cache.invalidate_key(&self.cache_scope, &self.bucket, key);
+            self.disk_cache
+                .invalidate_key(&self.cache_scope, &self.bucket, key);
             self.invalidate_path(key);
         }
         Ok(())
@@ -783,7 +869,13 @@ impl FileSystemContext for S3FileSystem {
             let marker = format!("{key}/");
             self.client
                 .put_object(&self.bucket, &marker, &[])
-                .map_err(|_| STATUS_ACCESS_DENIED)?;
+                .map_err(|e| {
+                    crate::log_debug(&format!(
+                        "ERROR: Create directory failed for {}/{marker}: {e}",
+                        self.bucket
+                    ));
+                    STATUS_ACCESS_DENIED
+                })?;
             self.invalidate_path(&key);
             if let Ok(mut mc) = self.meta_cache.lock() {
                 mc.insert(key.clone(), (Instant::now(), Some(meta.clone())));
@@ -896,6 +988,22 @@ impl FileSystemContext for S3FileSystem {
         drop(state);
         let ctx_key = context.key_str();
 
+        if max_len > 0 {
+            if let Some(staged) = self
+                .write_back_queue
+                .as_ref()
+                .and_then(|q| q.get_inflight_staging_path(&self.cache_scope, &self.bucket, &ctx_key))
+            {
+                if let Ok(mut sf) = File::open(&staged) {
+                    if sf.seek(SeekFrom::Start(offset)).is_ok() {
+                        if let Ok(n) = sf.read(&mut buffer[..max_len]) {
+                            return Ok(n as u32);
+                        }
+                    }
+                }
+            }
+        }
+
         if self.disk_cache.is_enabled() && max_len > 0 {
             let mut copied = 0usize;
             while copied < max_len {
@@ -903,9 +1011,12 @@ impl FileSystemContext for S3FileSystem {
                 let chunk_idx = cur_off / CACHE_CHUNK_SIZE;
                 let in_chunk = (cur_off % CACHE_CHUNK_SIZE) as usize;
 
-                let chunk_data = if let Some(cached) =
-                    self.disk_cache.get_chunk(&self.cache_scope, &self.bucket, &ctx_key, chunk_idx)
-                {
+                let chunk_data = if let Some(cached) = self.disk_cache.get_chunk(
+                    &self.cache_scope,
+                    &self.bucket,
+                    &ctx_key,
+                    chunk_idx,
+                ) {
                     cached
                 } else {
                     let chunk_start = chunk_idx * CACHE_CHUNK_SIZE;
@@ -914,7 +1025,13 @@ impl FileSystemContext for S3FileSystem {
                         .client
                         .get_object_range(&self.bucket, &ctx_key, chunk_start, chunk_len)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
-                    self.disk_cache.put_chunk(&self.cache_scope, &self.bucket, &ctx_key, chunk_idx, &fetched);
+                    self.disk_cache.put_chunk(
+                        &self.cache_scope,
+                        &self.bucket,
+                        &ctx_key,
+                        chunk_idx,
+                        &fetched,
+                    );
                     fetched
                 };
 
@@ -934,7 +1051,12 @@ impl FileSystemContext for S3FileSystem {
                         if next_start >= total_size {
                             break;
                         }
-                        if self.disk_cache.try_begin_prefetch(&self.cache_scope, &self.bucket, &ctx_key, next_idx) {
+                        if self.disk_cache.try_begin_prefetch(
+                            &self.cache_scope,
+                            &self.bucket,
+                            &ctx_key,
+                            next_idx,
+                        ) {
                             let client = Arc::clone(&self.client);
                             let cache = Arc::clone(&self.disk_cache);
                             let scope = self.cache_scope.clone();
@@ -1192,7 +1314,7 @@ impl FileSystemContext for S3FileSystem {
         let ctx_key = ctx.key_str();
         let mut state = ctx.state.lock().map_err(|_| STATUS_ACCESS_DENIED)?;
         if !ctx.is_dir {
-            self.flush_state(&ctx_key, &mut state)
+            self.flush_state(&ctx_key, &mut state, true)
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
         }
         let meta = CachedMeta {
@@ -1287,7 +1409,7 @@ impl FileSystemContext for S3FileSystem {
                     }
                 }
             } else if !context.is_dir {
-                let _ = self.flush_state(&ctx_key, &mut state);
+                let _ = self.flush_state(&ctx_key, &mut state, false);
             }
         }
     }
@@ -1295,8 +1417,8 @@ impl FileSystemContext for S3FileSystem {
     fn close(&self, context: Self::FileContext) {
         let ctx_key = context.key_str();
         if let Ok(mut state) = context.state.lock() {
-            if !state.delete_on_close && !context.is_dir {
-                let _ = self.flush_state(&ctx_key, &mut state);
+            if !state.delete_on_close && !state.deleted_remotely && !context.is_dir {
+                let _ = self.flush_state(&ctx_key, &mut state, false);
             }
         }
     }
@@ -1398,10 +1520,11 @@ impl FileSystemContext for S3FileSystem {
                     .map_err(|_| STATUS_ACCESS_DENIED)?;
             }
         } else {
-            // If file has buffered dirty data not yet flushed to S3, flush to old_key first or update key
+            // If file has buffered dirty data not yet flushed to S3, flush synchronously before rename
             if let Ok(mut st) = context.state.lock() {
                 if st.dirty {
-                    let _ = self.flush_state(&old_key, &mut st);
+                    self.flush_state(&old_key, &mut st, true)
+                        .map_err(|_| STATUS_ACCESS_DENIED)?;
                 }
             }
             if self.client.copy_object(&self.bucket, &old_key, &new_key).is_err() {
@@ -1861,6 +1984,432 @@ mod tests {
         let names: Vec<String> = root_entries.into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["Project & Docs".to_string()]);
 
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[derive(Default)]
+    struct PolicyMockRules {
+        deny_delete_keys: std::collections::HashSet<String>,
+        deny_put_keys: std::collections::HashSet<String>,
+    }
+
+    fn spawn_policy_mock_s3(
+        bucket_name: &str,
+        initial: Vec<(&str, &[u8])>,
+        rules: PolicyMockRules,
+    ) -> (String, Arc<Mutex<BTreeMap<String, Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut init_map = BTreeMap::new();
+        for (k, v) in initial {
+            init_map.insert(k.to_string(), v.to_vec());
+        }
+        let store = Arc::new(Mutex::new(init_map));
+        let store_ref = Arc::clone(&store);
+        let rules = Arc::new(rules);
+        let bprefix = format!("/{bucket_name}");
+
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0].to_string();
+                let raw_target = parts[1].to_string();
+
+                let mut content_len = 0usize;
+                let mut range_hdr: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((hk, hv)) = line.split_once(':') {
+                        if hk.eq_ignore_ascii_case("content-length") {
+                            content_len = hv.trim().parse().unwrap_or(0);
+                        } else if hk.eq_ignore_ascii_case("range") {
+                            range_hdr = Some(hv.trim().to_string());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+
+                let (path_part, query_part) = match raw_target.split_once('?') {
+                    Some((p, q)) => (p, q),
+                    None => (raw_target.as_str(), ""),
+                };
+                let stripped = path_part
+                    .strip_prefix(&format!("{bprefix}/"))
+                    .or_else(|| path_part.strip_prefix(&bprefix))
+                    .unwrap_or("");
+                let key = stripped.replace("%20", " ");
+
+                let mut st = store_ref.lock().unwrap();
+                if method == "GET" && query_part.contains("list-type=2") {
+                    let mut contents = String::new();
+                    for (k, data) in st.iter() {
+                        contents.push_str(&format!(
+                            "<Contents><Key>{k}</Key><Size>{}</Size><LastModified>2026-12-04T00:00:00Z</LastModified></Contents>",
+                            data.len()
+                        ));
+                    }
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "GET" {
+                    if let Some(data) = st.get(&key) {
+                        let slice: &[u8] = if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                            if let Some((a, b)) = r.split_once('-') {
+                                let start: usize = a.parse().unwrap_or(0).min(data.len());
+                                let end: usize = b.parse::<usize>().map(|e| (e + 1).min(data.len())).unwrap_or(data.len());
+                                &data[start..end]
+                            } else {
+                                data.as_slice()
+                            }
+                        } else {
+                            data.as_slice()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                } else if method == "PUT" {
+                    if rules.deny_put_keys.contains(&key) {
+                        let err = "<Error><Code>AccessDenied</Code><Message>PUT denied</Message></Error>";
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        st.insert(key, body);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                } else if method == "DELETE" {
+                    if rules.deny_delete_keys.contains(&key) {
+                        let err = "<Error><Code>AccessDenied</Code><Message>DELETE denied</Message></Error>";
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        st.remove(&key);
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), store)
+    }
+
+    #[test]
+    fn test_qa_bug1_disk_cache_isolates_same_bucket_key_across_different_endpoints() {
+        let (ep_a, _) = spawn_policy_mock_s3("qa", vec![("keep.txt", b"AAAA")], PolicyMockRules::default());
+        let (ep_b, _) = spawn_policy_mock_s3("qa", vec![("keep.txt", b"BBBB")], PolicyMockRules::default());
+
+        let client_a = Arc::new(
+            S3Client::new(S3Config {
+                endpoint: ep_a,
+                region: "us-east-1".to_string(),
+                access_key: "acctA".to_string(),
+                secret_key: "secA".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+        let client_b = Arc::new(
+            S3Client::new(S3Config {
+                endpoint: ep_b,
+                region: "us-east-1".to_string(),
+                access_key: "acctB".to_string(),
+                secret_key: "secB".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+
+        let cache_dir = std::env::temp_dir().join(format!("vps3_qa_bug1_{}", std::process::id()));
+        // Shared DiskCache across BOTH drives (Disk Cache ON!)
+        let shared_cache = Arc::new(DiskCache::new(cache_dir.clone(), 64, true));
+
+        let fs_a = S3FileSystem::new(
+            client_a,
+            "qa".to_string(),
+            String::new(),
+            "DriveA".to_string(),
+            false,
+            30,
+            8,
+            2,
+            0,
+            false,
+            ".trash".to_string(),
+            Arc::clone(&shared_cache),
+            None,
+        );
+        let fs_b = S3FileSystem::new(
+            client_b,
+            "qa".to_string(),
+            String::new(),
+            "DriveB".to_string(),
+            false,
+            30,
+            8,
+            2,
+            0,
+            false,
+            ".trash".to_string(),
+            Arc::clone(&shared_cache),
+            None,
+        );
+
+        let fname = U16CString::from_str("\\keep.txt").unwrap();
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+
+        // Read keep.txt from Drive A -> "AAAA"
+        let ctx_a = fs_a.open(&fname, 0, 0, &mut oi).expect("open A");
+        let mut buf_a = [0u8; 16];
+        let n_a = fs_a.read(&ctx_a, &mut buf_a, 0).expect("read A") as usize;
+        assert_eq!(&buf_a[..n_a], b"AAAA");
+        fs_a.close(ctx_a);
+
+        // Read keep.txt from Drive B -> MUST return "BBBB", NOT cached "AAAA"!
+        let ctx_b = fs_b.open(&fname, 0, 0, &mut oi).expect("open B");
+        let mut buf_b = [0u8; 16];
+        let n_b = fs_b.read(&ctx_b, &mut buf_b, 0).expect("read B") as usize;
+        assert_eq!(
+            &buf_b[..n_b],
+            b"BBBB",
+            "Drive B must return its own endpoint's BBBB, not Drive A's cached AAAA!"
+        );
+        fs_b.close(ctx_b);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_qa_bug2_delete_rejected_403_fails_keeps_file_visible_and_logs_error() {
+        let mut rules = PolicyMockRules::default();
+        rules.deny_delete_keys.insert("keep.txt".to_string());
+        let (ep, store) = spawn_policy_mock_s3("qa", vec![("keep.txt", b"AAAA")], rules);
+
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint: ep,
+                region: "us-east-1".to_string(),
+                access_key: "acct".to_string(),
+                secret_key: "sec".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+
+        let cache_dir = std::env::temp_dir().join(format!("vps3_qa_bug2_{}", std::process::id()));
+        let fs = S3FileSystem::new(
+            client,
+            "qa".to_string(),
+            String::new(),
+            "Drive".to_string(),
+            false,
+            30,
+            8,
+            2,
+            0,
+            false,
+            ".trash".to_string(),
+            Arc::new(DiskCache::new(cache_dir.clone(), 16, false)),
+            None,
+        );
+
+        let fname = U16CString::from_str("\\keep.txt").unwrap();
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+
+        // 1. Standard Windows delete flow: open -> set_delete(true) -> cleanup -> close
+        let ctx = fs.open(&fname, 0, 0, &mut oi).expect("open keep.txt");
+        let del_res = fs.set_delete(&ctx, &fname, true);
+        assert!(
+            del_res.is_err(),
+            "set_delete MUST return error to Windows when S3 returns 403!"
+        );
+        fs.cleanup(&ctx, None, 0);
+        fs.close(ctx);
+
+        // 2. Legacy FILE_DELETE_ON_CLOSE flow must also fail directly on open()
+        let del_on_close_res = fs.open(&fname, FILE_DELETE_ON_CLOSE, 0, &mut oi);
+        assert!(
+            del_on_close_res.is_err(),
+            "FILE_DELETE_ON_CLOSE open MUST fail when S3 returns 403!"
+        );
+
+        // 3. File must still exist on S3 AND remain visible on the drive (no false tombstone/cache eviction!)
+        assert!(store.lock().unwrap().contains_key("keep.txt"));
+        let entries = fs.list_dir("").expect("list root");
+        assert!(
+            entries.iter().any(|(n, _)| n == "keep.txt"),
+            "keep.txt must remain visible in directory listing after rejected delete!"
+        );
+
+        // 4. app.log must contain the logged 403 delete failure
+        let log_text = std::fs::read_to_string(crate::app_data_dir().join("app.log")).unwrap_or_default();
+        assert!(
+            log_text.contains("qa/keep.txt") && log_text.contains("403"),
+            "app.log must record the 403 delete error"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_qa_bug3_write_back_preserves_staging_on_403_and_cleans_up_on_200() {
+        use crate::cache::TransferTracker;
+
+        let mut rules = PolicyMockRules::default();
+        rules.deny_put_keys.insert("reject.txt".to_string());
+        let (ep, store) = spawn_policy_mock_s3("qa", vec![], rules);
+
+        let client = Arc::new(
+            S3Client::new(S3Config {
+                endpoint: ep,
+                region: "us-east-1".to_string(),
+                access_key: "acct".to_string(),
+                secret_key: "sec".to_string(),
+                path_style: true,
+                custom_headers: Vec::new(),
+                timeout_secs: 10,
+                no_proxy: true,
+                proxy_url: None,
+            })
+            .unwrap(),
+        );
+
+        let tracker = Arc::new(TransferTracker::new());
+        let wb_queue = Arc::new(WriteBackQueue::new(2, Arc::clone(&tracker)));
+        let cache_dir = std::env::temp_dir().join(format!("vps3_qa_bug3_{}", std::process::id()));
+        let fs = S3FileSystem::new(
+            client,
+            "qa".to_string(),
+            String::new(),
+            "Drive".to_string(),
+            false,
+            30,
+            8,
+            2,
+            0,
+            false,
+            ".trash".to_string(),
+            Arc::new(DiskCache::new(cache_dir.clone(), 16, false)),
+            Some(Arc::clone(&wb_queue)),
+        );
+
+        let mut oi = unsafe { std::mem::zeroed::<OpenFileInfo>() };
+        let mut fi = unsafe { std::mem::zeroed::<FileInfo>() };
+
+        // Write pass.txt and reject.txt back-to-back in the same millisecond
+        let pass_name = U16CString::from_str("\\pass.txt").unwrap();
+        let ctx_pass = fs.create(&pass_name, 0, 0, 0, None, 0, None, false, &mut oi).unwrap();
+        fs.write(&ctx_pass, b"PASS_PAYLOAD", 0, false, false, &mut fi).unwrap();
+        fs.cleanup(&ctx_pass, None, 0);
+        fs.close(ctx_pass);
+
+        let reject_name = U16CString::from_str("\\reject.txt").unwrap();
+        let ctx_rej = fs.create(&reject_name, 0, 0, 0, None, 0, None, false, &mut oi).unwrap();
+        fs.write(&ctx_rej, b"PRECIOUS_REJECTED_DATA", 0, false, false, &mut fi).unwrap();
+        fs.cleanup(&ctx_rej, None, 0);
+        fs.close(ctx_rej);
+
+        // Wait for background Write-Back workers to complete both jobs
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = tracker.snapshot();
+            let done_count = snap
+                .iter()
+                .filter(|t| t.status == "done" || t.status == "error")
+                .count();
+            if done_count >= 2 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let snap = tracker.snapshot();
+        let pass_item = snap.iter().find(|t| t.key == "pass.txt").expect("pass transfer");
+        let rej_item = snap.iter().find(|t| t.key == "reject.txt").expect("reject transfer");
+
+        // pass.txt succeeded -> uploaded to S3, no staging file kept
+        assert_eq!(pass_item.status, "done");
+        assert!(pass_item.staging_path.is_none());
+        assert_eq!(
+            store.lock().unwrap().get("pass.txt").map(|v| v.as_slice()),
+            Some(b"PASS_PAYLOAD".as_slice())
+        );
+
+        // reject.txt failed with 403 -> marked error, staging file PRESERVED with exact bytes, NOT in S3 or fake meta_cache!
+        assert_eq!(rej_item.status, "error");
+        let preserved_path = PathBuf::from(
+            rej_item
+                .staging_path
+                .as_ref()
+                .expect("staging_path MUST be preserved on upload failure"),
+        );
+        assert!(
+            preserved_path.exists(),
+            "Failed staging file must NOT be deleted on 403!"
+        );
+        assert_eq!(
+            std::fs::read(&preserved_path).unwrap(),
+            b"PRECIOUS_REJECTED_DATA"
+        );
+        assert!(!store.lock().unwrap().contains_key("reject.txt"));
+        assert!(
+            fs.get_meta("reject.txt").unwrap().is_none(),
+            "Optimistic meta_cache entry for reject.txt must be evicted after 403!"
+        );
+
+        // Explicit FlushFileBuffers (`flush`) on a rejected key must synchronously return error to Windows!
+        let ctx_sync = fs.create(&reject_name, 0, 0, 0, None, 0, None, false, &mut oi).unwrap();
+        fs.write(&ctx_sync, b"SYNC_TEST", 0, false, false, &mut fi).unwrap();
+        let flush_res = fs.flush(Some(&ctx_sync), &mut fi);
+        assert!(
+            flush_res.is_err(),
+            "Explicit FlushFileBuffers must report 403 error synchronously!"
+        );
+
+        // Clean up test artifacts
+        let _ = std::fs::remove_file(&preserved_path);
+        let _ = std::fs::remove_file(preserved_path.with_extension("meta.json"));
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

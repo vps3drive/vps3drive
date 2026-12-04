@@ -2188,6 +2188,16 @@ fn main() {
                                 ctrl.log("Disk LRU read cache cleared.");
                                 let _ = webview.evaluate_script(&ctrl.state_script());
                             }
+                            "retry_transfer" => {
+                                if let Some(tid) = val.get("id").and_then(|v| v.as_u64()) {
+                                    if ctrl.write_back_queue.retry_failed(tid) {
+                                        ctrl.log(format!("Retrying failed upload transfer #{tid}..."));
+                                    } else {
+                                        ctrl.log(format!("Cannot retry transfer #{tid}: staging file no longer available."));
+                                    }
+                                    let _ = webview.evaluate_script(&ctrl.state_script());
+                                }
+                            }
                             "toggle_context_menu" => {
                                 let enable = val["enable"].as_bool().unwrap_or(false);
                                 let res = if enable {
