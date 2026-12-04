@@ -39,6 +39,7 @@ struct DirCacheEntry {
 
 pub struct S3FileSystem {
     client: Arc<S3Client>,
+    cache_scope: String,
     bucket: String,
     prefix: String,
     volume_label: String,
@@ -126,8 +127,10 @@ impl S3FileSystem {
         } else {
             clean_trash
         };
+        let cache_scope = client.cache_scope();
         Self {
             client,
+            cache_scope,
             bucket,
             prefix: clean_prefix,
             volume_label,
@@ -180,7 +183,7 @@ impl S3FileSystem {
         if let Ok(mut mc) = self.meta_cache.lock() {
             mc.clear();
         }
-        self.disk_cache.clear();
+        self.disk_cache.invalidate_prefix(&self.cache_scope, &self.bucket, "");
     }
 
     pub fn purge_path_cache(&self, key: &str) {
@@ -194,7 +197,7 @@ impl S3FileSystem {
             let prefix_slash = format!("{clean}/");
             dc.retain(|k, _| k != clean && k != &parent && !k.starts_with(&prefix_slash));
         }
-        self.disk_cache.invalidate_prefix(&self.bucket, clean);
+        self.disk_cache.invalidate_prefix(&self.cache_scope, &self.bucket, clean);
     }
 
     fn trash_root(&self) -> String {
@@ -494,7 +497,7 @@ impl S3FileSystem {
     }
 
     fn update_caches_on_write(&self, key: &str, size: u64, last_modified: u64) {
-        self.disk_cache.invalidate_key(&self.bucket, key);
+        self.disk_cache.invalidate_key(&self.cache_scope, &self.bucket, key);
         if let Ok(mut mc) = self.meta_cache.lock() {
             mc.insert(
                 key.to_string(),
@@ -621,7 +624,7 @@ impl S3FileSystem {
         if queued {
             self.update_caches_on_write(key, state.size, state.last_modified);
         } else {
-            self.disk_cache.invalidate_key(&self.bucket, key);
+            self.disk_cache.invalidate_key(&self.cache_scope, &self.bucket, key);
             self.invalidate_path(key);
         }
         Ok(())
@@ -860,7 +863,7 @@ impl FileSystemContext for S3FileSystem {
                 let in_chunk = (cur_off % CACHE_CHUNK_SIZE) as usize;
 
                 let chunk_data = if let Some(cached) =
-                    self.disk_cache.get_chunk(&self.bucket, &ctx_key, chunk_idx)
+                    self.disk_cache.get_chunk(&self.cache_scope, &self.bucket, &ctx_key, chunk_idx)
                 {
                     cached
                 } else {
@@ -870,8 +873,7 @@ impl FileSystemContext for S3FileSystem {
                         .client
                         .get_object_range(&self.bucket, &ctx_key, chunk_start, chunk_len)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
-                    self.disk_cache
-                        .put_chunk(&self.bucket, &ctx_key, chunk_idx, &fetched);
+                    self.disk_cache.put_chunk(&self.cache_scope, &self.bucket, &ctx_key, chunk_idx, &fetched);
                     fetched
                 };
 
@@ -891,9 +893,10 @@ impl FileSystemContext for S3FileSystem {
                         if next_start >= total_size {
                             break;
                         }
-                        if self.disk_cache.try_begin_prefetch(&self.bucket, &ctx_key, next_idx) {
+                        if self.disk_cache.try_begin_prefetch(&self.cache_scope, &self.bucket, &ctx_key, next_idx) {
                             let client = Arc::clone(&self.client);
                             let cache = Arc::clone(&self.disk_cache);
+                            let scope = self.cache_scope.clone();
                             let bucket = self.bucket.clone();
                             let key = ctx_key.clone();
                             let fetch_len = (total_size - next_start).min(CACHE_CHUNK_SIZE) as usize;
@@ -901,9 +904,9 @@ impl FileSystemContext for S3FileSystem {
                                 if let Ok(data) =
                                     client.get_object_range(&bucket, &key, next_start, fetch_len)
                                 {
-                                    cache.put_chunk(&bucket, &key, next_idx, &data);
+                                    cache.put_chunk(&scope, &bucket, &key, next_idx, &data);
                                 }
-                                cache.end_prefetch(&bucket, &key, next_idx);
+                                cache.end_prefetch(&scope, &bucket, &key, next_idx);
                             });
                         }
                     }

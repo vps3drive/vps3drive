@@ -74,6 +74,22 @@ impl S3Client {
         Ok(Self { config, http })
     }
 
+    pub fn cache_scope(&self) -> String {
+        let ep = self
+            .config
+            .endpoint
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let region = self.config.region.trim().to_ascii_lowercase();
+        let style = if self.config.path_style {
+            "path"
+        } else {
+            "vhost"
+        };
+        format!("{ep}|{region}|{style}|{}", self.config.access_key.trim())
+    }
+
     pub fn list_buckets(&self) -> Result<Vec<String>, String> {
         let resp = self.signed_request(Method::GET, "", "", &[], &[], None)?;
         let body = resp.text().map_err(|e| format!("Read body failed: {e}"))?;

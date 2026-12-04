@@ -149,17 +149,17 @@ impl DiskCache {
         self.inner.lock().map(|g| g.enabled && g.max_bytes > 0).unwrap_or(false)
     }
 
-    fn object_id(bucket: &str, key: &str) -> String {
-        format!("{bucket}/{key}")
+    fn object_id(scope: &str, bucket: &str, key: &str) -> String {
+        format!("{scope}\0{bucket}\0{key}")
     }
 
     fn chunk_path(&self, obj_id: &str, chunk_idx: u64) -> PathBuf {
         let hash = hex::encode(Sha256::digest(obj_id.as_bytes()));
-        self.root_dir.join(format!("{}_{}.chk", &hash[..24], chunk_idx))
+        self.root_dir.join(format!("{}_{}.chk", &hash[..32], chunk_idx))
     }
 
-    pub fn get_chunk(&self, bucket: &str, key: &str, chunk_idx: u64) -> Option<Vec<u8>> {
-        let obj_id = Self::object_id(bucket, key);
+    pub fn get_chunk(&self, scope: &str, bucket: &str, key: &str, chunk_idx: u64) -> Option<Vec<u8>> {
+        let obj_id = Self::object_id(scope, bucket, key);
         let path = {
             let mut g = self.inner.lock().ok()?;
             if !g.enabled {
@@ -184,8 +184,8 @@ impl DiskCache {
         }
     }
 
-    pub fn put_chunk(&self, bucket: &str, key: &str, chunk_idx: u64, data: &[u8]) {
-        let obj_id = Self::object_id(bucket, key);
+    pub fn put_chunk(&self, scope: &str, bucket: &str, key: &str, chunk_idx: u64, data: &[u8]) {
+        let obj_id = Self::object_id(scope, bucket, key);
         let path = self.chunk_path(&obj_id, chunk_idx);
         let size = data.len() as u64;
 
@@ -221,8 +221,8 @@ impl DiskCache {
         }
     }
 
-    pub fn invalidate_key(&self, bucket: &str, key: &str) {
-        let obj_id = Self::object_id(bucket, key);
+    pub fn invalidate_key(&self, scope: &str, bucket: &str, key: &str) {
+        let obj_id = Self::object_id(scope, bucket, key);
         if let Ok(mut g) = self.inner.lock() {
             let keys: Vec<(String, u64)> = g
                 .entries
@@ -239,13 +239,20 @@ impl DiskCache {
         }
     }
 
-    pub fn invalidate_prefix(&self, bucket: &str, prefix: &str) {
-        let obj_prefix = Self::object_id(bucket, prefix);
+    pub fn invalidate_prefix(&self, scope: &str, bucket: &str, prefix: &str) {
+        let bucket_root = format!("{scope}\0{bucket}\0");
+        let obj_prefix = Self::object_id(scope, bucket, prefix);
         if let Ok(mut g) = self.inner.lock() {
             let keys: Vec<(String, u64)> = g
                 .entries
                 .keys()
-                .filter(|(id, _)| id == &obj_prefix || id.starts_with(&format!("{obj_prefix}/")))
+                .filter(|(id, _)| {
+                    if prefix.is_empty() {
+                        id.starts_with(&bucket_root)
+                    } else {
+                        id == &obj_prefix || id.starts_with(&format!("{obj_prefix}/"))
+                    }
+                })
                 .cloned()
                 .collect();
             for k in keys {
@@ -270,8 +277,8 @@ impl DiskCache {
             .unwrap_or((0, 0))
     }
 
-    pub fn try_begin_prefetch(&self, bucket: &str, key: &str, chunk_idx: u64) -> bool {
-        let obj_id = Self::object_id(bucket, key);
+    pub fn try_begin_prefetch(&self, scope: &str, bucket: &str, key: &str, chunk_idx: u64) -> bool {
+        let obj_id = Self::object_id(scope, bucket, key);
         if let Ok(g) = self.inner.lock() {
             if !g.enabled || g.entries.contains_key(&(obj_id.clone(), chunk_idx)) {
                 return false;
@@ -283,8 +290,8 @@ impl DiskCache {
         false
     }
 
-    pub fn end_prefetch(&self, bucket: &str, key: &str, chunk_idx: u64) {
-        let obj_id = Self::object_id(bucket, key);
+    pub fn end_prefetch(&self, scope: &str, bucket: &str, key: &str, chunk_idx: u64) {
+        let obj_id = Self::object_id(scope, bucket, key);
         if let Ok(mut inf) = self.inflight_prefetch.lock() {
             inf.remove(&(obj_id, chunk_idx));
         }
